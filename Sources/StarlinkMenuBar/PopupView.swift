@@ -283,48 +283,133 @@ private struct NotConnectedPanel: View {
     let monitor: DishMonitor
     let onRefresh: () -> Void
 
+    /// The grey of the panel's secondary text, for its symbols too.
+    private let grey = Color.secondary
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .center, spacing: 10) {
-                Image(nsImage: StatusIcon.image(for: monitor.icon))
-                    .renderingMode(.original)
-                    .scaleEffect(1.5)
-                    .frame(width: 32, height: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(monitor.assessment?.headline ?? "Checking…").font(.headline)
-                    if let d = monitor.assessment?.detail {
-                        Text(d).font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-                Button(action: onRefresh) { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless)
-                    .help("Refresh now")
-            }
-            Divider()
-            VStack(alignment: .leading, spacing: 6) {
-                Text("This Mac's traffic doesn't appear to be going through a Starlink dish.")
-                    .font(.callout)
-                Text("The app looks for the dish's local API at 192.168.100.1:9201. That address answers on any network downstream of a Starlink dish — including through a third‑party router in bypass mode — as long as the router doesn't block it.")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                if let i = monitor.networkInterface {
-                    LabeledContent("Active interface", value: i).font(.caption)
-                }
-                if let e = monitor.lastError {
-                    Text(e).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(2)
+        HStack(alignment: .center, spacing: 10) {
+            DisconnectedSatelliteGlyph(colour: grey)
+                .frame(width: 26, height: 26)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(monitor.assessment?.headline ?? "Checking…").font(.headline)
+                if let d = monitor.assessment?.detail {
+                    Text(monitor.networkInterface.map { "\(d) (\($0))" } ?? d)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            Divider()
-            HStack {
-                Link("Open dish web UI", destination: URL(string: "http://192.168.100.1")!)
-                    .font(.caption)
-                Spacer()
-                Button("Quit") { NSApplication.shared.terminate(nil) }
-                    .controlSize(.small)
+            Spacer(minLength: 8)
+            // Quit is kept off the right-hand end, where a click meant to dismiss the popup might land. Each
+            // button's whole square takes clicks: they touch but don't overlap.
+            HStack(spacing: 0) {
+                Button { NSApplication.shared.terminate(nil) } label: {
+                    hitTarget(Image(nsImage: Self.quitImage).renderingMode(.template))
+                }
+                .help("Quit Starlink Menu Bar")
+                Button { NSWorkspace.shared.open(dishWebUI) } label: {
+                    hitTarget(ExternalLinkGlyph().fill(grey).frame(width: 13, height: 13))
+                }
+                .help("Open the dish's web UI (192.168.100.1)")
+                Button(action: onRefresh) {
+                    hitTarget(Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)))
+                }
+                .help("Refresh now")
             }
+            .buttonStyle(.plain)
+            .foregroundStyle(grey)
+            // The targets reach into the panel's margin, so the symbols keep their place.
+            .padding(.vertical, -(Self.target - 26) / 2)
+            .padding(.trailing, -(Self.target - 16) / 2)
         }
         .padding(14)
+    }
+
+    /// Side of each button's square hit target.
+    static let target: CGFloat = 40
+
+    private func hitTarget(_ symbol: some View) -> some View {
+        symbol
+            .frame(width: Self.target, height: Self.target)
+            .contentShape(Rectangle())
+    }
+
+    /// The symbol macOS gives the Quit item of every app menu (⌘Q): an × in a rounded rectangle. It's a
+    /// private symbol the system assigns to menu items with the standard terminate action, so take it from one.
+    static let quitImage: NSImage = {
+        let item = NSMenuItem(title: "Quit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        NSMenu().addItem(item)
+        return item.image ?? NSImage(systemSymbolName: "xmark.rectangle", accessibilityDescription: "Quit")!
+    }()
+}
+
+/// Wikipedia's external-link symbol ("link-external-small-ltr", 12 × 12): a box with an arrow leaving it
+/// at the top right.
+struct ExternalLinkGlyph: Shape {
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        // The arrow: M6 1h5v5L8.86 3.85 4.7 8 4 7.3l4.15-4.16z
+        p.addLines([CGPoint(x: 6, y: 1), CGPoint(x: 11, y: 1), CGPoint(x: 11, y: 6), CGPoint(x: 8.86, y: 3.85),
+                    CGPoint(x: 4.7, y: 8), CGPoint(x: 4, y: 7.3), CGPoint(x: 8.15, y: 3.14)])
+        p.closeSubpath()
+        // The box, open at the top right, with 1-unit rounded corners:
+        // M2 3h2v1H2v6h6V8h1v2a1 1 0 0 1-1 1H2a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1
+        p.move(to: CGPoint(x: 2, y: 3))
+        p.addLines([CGPoint(x: 2, y: 3), CGPoint(x: 4, y: 3), CGPoint(x: 4, y: 4), CGPoint(x: 2, y: 4),
+                    CGPoint(x: 2, y: 10), CGPoint(x: 8, y: 10), CGPoint(x: 8, y: 8), CGPoint(x: 9, y: 8), CGPoint(x: 9, y: 10)])
+        p.addArc(tangent1End: CGPoint(x: 9, y: 11), tangent2End: CGPoint(x: 8, y: 11), radius: 1)
+        p.addLine(to: CGPoint(x: 2, y: 11))
+        p.addArc(tangent1End: CGPoint(x: 1, y: 11), tangent2End: CGPoint(x: 1, y: 10), radius: 1)
+        p.addLine(to: CGPoint(x: 1, y: 4))
+        p.addArc(tangent1End: CGPoint(x: 1, y: 3), tangent2End: CGPoint(x: 2, y: 3), radius: 1)
+        p.closeSubpath()
+        let fit = min(rect.width, rect.height) / 12
+        return p.applying(CGAffineTransform(scaleX: fit, y: fit)
+            .concatenating(CGAffineTransform(translationX: rect.midX - 6 * fit, y: rect.midY - 6 * fit)))
+    }
+}
+
+/// The HUD's satellite (mirrored) struck through from top right to bottom left, with a gap cut round the
+/// slash, like the menu bar's "no dish" icon.
+struct DisconnectedSatelliteGlyph: View {
+    let colour: Color
+
+    var body: some View {
+        GeometryReader { g in
+            let side = min(g.size.width, g.size.height)
+            ZStack {
+                SatelliteGlyph()
+                    .fill(colour, style: FillStyle(eoFill: true))
+                    // Mirrored, so its panels run across the slash rather than along it.
+                    .scaleEffect(x: -1, y: 1)
+                    .mask {
+                        ZStack {
+                            Rectangle()
+                            SlashBand(width: side * 0.2).blendMode(.destinationOut)     // the gap
+                        }
+                        .compositingGroup()
+                    }
+                SlashBand(width: side * 0.09).fill(colour)
+            }
+        }
+    }
+}
+
+/// A band through the centre, from the top right to the bottom left (dx/dy = −0.75, like the menu bar slash),
+/// running off both edges.
+struct SlashBand: Shape {
+    var width: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        let c = CGPoint(x: rect.midX, y: rect.midY)
+        let d = CGVector(dx: -0.6, dy: 0.8)                     // along the slash, unit length
+        let n = CGVector(dx: 0.8, dy: 0.6)                      // across it
+        let half = max(rect.width, rect.height) * 0.62, w = width / 2
+        var p = Path()
+        p.addLines([CGPoint(x: c.x - d.dx * half - n.dx * w, y: c.y - d.dy * half - n.dy * w),
+                    CGPoint(x: c.x - d.dx * half + n.dx * w, y: c.y - d.dy * half + n.dy * w),
+                    CGPoint(x: c.x + d.dx * half + n.dx * w, y: c.y + d.dy * half + n.dy * w),
+                    CGPoint(x: c.x + d.dx * half - n.dx * w, y: c.y + d.dy * half - n.dy * w)])
+        p.closeSubpath()
+        return p
     }
 }
 

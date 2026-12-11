@@ -31,7 +31,9 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
     right the current up/down rates.
   * Double-click the view to zoom out to the Earth view and back. Right-click it for Refresh, Open Dish Web
     UI, Zoom Out to Earth / Zoom In to Dish, and Quit; ⌘Q also quits. Without a dish, the popup
-    shrinks to a short "not connected" panel.
+    shrinks to one line: a struck-through grey satellite, "Not connected via Starlink" with the address
+    tried and the network interface, and grey buttons to quit, open the dish's web UI and refresh (quit
+    is kept off the right-hand end, so a click meant to dismiss the popup can't land on it).
 * **Sky view** (SceneKit, `SkyScene.swift`): in the style of the Starlink app, the terminal floats above a compass rose
   lit by a point light beneath it. A long tick on the compass rose marks the dish's azimuth, labelled
   `az° ∡el°`. The obstruction map is projected as dots onto a hemisphere (white = clear,
