@@ -7,6 +7,7 @@ struct PopupView: View {
     @Bindable var monitor: DishMonitor
     var catalog = SatelliteCatalog.shared
     var location = ObserverLocation.shared
+    var display = DisplaySettings.shared
     /// Outlives the popup's open/close cycles so the scene isn't rebuilt and the orbit angle is kept.
     @State private var sky = SkyScene()
     @State private var contentSize: CGSize = .zero
@@ -26,6 +27,7 @@ struct PopupView: View {
                     if monitor.isPopupOpen {
                         SkySceneView(sky: sky, status: s, map: monitor.obstructionMap,
                                      constellation: catalog.constellation, observer: location.observer,
+                                     beamOptions: display.beams, showsObstructions: display.showObstructions,
                                      onRefresh: refresh)
                     } else {
                         Color(nsColor: SkyScene.background)
@@ -101,7 +103,7 @@ struct SkyHUD: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("Settings: open at login, the dish's web UI, quit")
+                    .help("Settings: open at login, what the view shows, the dish's web UI, quit")
                 }
             }
             Spacer(minLength: 0)

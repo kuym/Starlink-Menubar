@@ -29,6 +29,7 @@ enum SettingsWindow {
 
 struct SettingsView: View {
     @State private var loginItem = LoginItem()
+    @Bindable private var display = DisplaySettings.shared
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -45,6 +46,16 @@ struct SettingsView: View {
                     }
                 }
             }
+            Divider()
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Highlight the primary beam", isOn: $display.showPrimaryBeam)
+                    .help("Draw the closest satellite's beam bright and glowing; when off, it looks like the secondary beams")
+                Toggle("Show secondary beams", isOn: $display.showSecondaryBeams)
+                    .help("Draw faint beams to the other satellites in the dish's field of view")
+                Toggle("Enable obstructions", isOn: $display.showObstructions)
+                    .help("Draw the dish's obstruction map as a dome of dots (click to hide or show)")
+            }
+            .toggleStyle(.checkbox)
             Divider()
             HStack {
                 Button("Open Starlink Web UI") { NSWorkspace.shared.open(dishWebUI) }

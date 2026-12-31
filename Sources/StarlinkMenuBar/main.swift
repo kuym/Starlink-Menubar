@@ -73,6 +73,9 @@ if CommandLine.arguments.contains("--dump") {
         let constellation = SatelliteCatalog.loadCached()
         sky.beams.setConstellation(constellation)
         sky.beams.setObserver(ObserverLocation.shared.observer)
+        // As set in Settings; override with e.g. `-showPrimaryBeam NO` after the directory.
+        sky.beams.setOptions(DisplaySettings.shared.beams)
+        sky.setShowsObstructions(DisplaySettings.shared.showObstructions)
         print("satellites:", constellation.map { "\($0.count) in the cached catalogue" } ?? "no cached TLEs at \(SatelliteCatalog.cacheURL.path)")
         let scnView = SCNView(frame: CGRect(x: 0, y: 0, width: PopupView.width * 2, height: PopupView.skyHeight * 2),
                               options: [SCNView.Option.preferredRenderingAPI.rawValue: SCNRenderingAPI.metal.rawValue])

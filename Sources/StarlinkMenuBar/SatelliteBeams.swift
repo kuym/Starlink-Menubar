@@ -40,8 +40,18 @@ final class SatelliteBeams: @unchecked Sendable {
     /// that a satellite is outside the dish's field of view however the antenna is tilted.
     static let minElevationDeg: Float = 25
 
+    /// Which beams to draw (from the settings window).
+    struct Options: Equatable, Sendable {
+        /// Highlight the closest satellite's beam; when off, it's drawn like the others.
+        var primary = true
+        /// Draw the other satellites' beams. With both off, there are no beams at all.
+        var secondary = true
+        var drawsAny: Bool { primary || secondary }
+    }
+
     // Inputs (main thread → render thread).
     private let lock = NSLock()
+    private var options = Options()
     private var constellation: Constellation?
     private var observer: Observer?
     private var boresight: SIMD3<Float>?
@@ -49,6 +59,7 @@ final class SatelliteBeams: @unchecked Sendable {
 
     // Render-thread state.
     private var seenVersion = -1
+    private var seenOptions = Options()
     private var candidates: [Int] = []
     private var candidatesTime: TimeInterval = -.infinity
     private struct Sample { var dir: SIMD3<Float>; var range: Float }
@@ -111,6 +122,11 @@ final class SatelliteBeams: @unchecked Sendable {
         boresight = b
     }
 
+    func setOptions(_ o: Options) {
+        lock.lock(); defer { lock.unlock() }
+        options = o
+    }
+
     /// The constellation and observer currently in use (for the Earth view).
     var inputs: (Constellation?, Observer?) {
         lock.lock(); defer { lock.unlock() }
@@ -120,7 +136,7 @@ final class SatelliteBeams: @unchecked Sendable {
     /// True when there is something to draw (and so the view should keep rendering to animate it).
     var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
-        return constellation != nil && observer != nil && boresight != nil
+        return options.drawsAny && constellation != nil && observer != nil && boresight != nil
     }
 
     // MARK: Frame
@@ -128,8 +144,9 @@ final class SatelliteBeams: @unchecked Sendable {
     func renderFrame(cameraPosition cam: SIMD3<Float>, date: Date = Date()) {
         lock.lock()
         let (constellation, observer, boresight, version) = (self.constellation, self.observer, self.boresight, inputsVersion)
+        let options = self.options
         lock.unlock()
-        guard let constellation, let observer, let boresight else { hideAll(); return }
+        guard options.drawsAny, let constellation, let observer, let boresight else { hideAll(); return }
 
         let now = date.timeIntervalSinceReferenceDate
         if version != seenVersion {
@@ -170,14 +187,19 @@ final class SatelliteBeams: @unchecked Sendable {
                        ?? visible.min { $0.range < $1.range })?.id
 
         let origin = SkyScene.terminalCenter + boresight * (SkyScene.terminalThickness / 2)
+        // A settings change applies at once; only handovers between satellites ease.
+        let snap = options != seenOptions
+        seenOptions = options
         var shown = Set<Int>()
         frameBeams.removeAll(keepingCapacity: true)
         for v in visible {
-            let target: Float = v.id == closest ? 1 : Self.dimLevel * Self.boresightFalloff(v.dir, boresight)
+            let target: Float = if options.primary && v.id == closest { 1 }
+                else if options.secondary { Self.dimLevel * Self.boresightFalloff(v.dir, boresight) }
+                else { 0 }
             var beam: Beam
             if let b = beams[v.id] {
                 beam = b
-                beam.level += (target - beam.level) * (1 - exp(-dt / Self.levelEaseSeconds))
+                beam.level += (target - beam.level) * (snap ? 1 : 1 - exp(-dt / Self.levelEaseSeconds))
             } else {
                 guard let node = pool.popLast() else { continue }
                 beam = Beam(node: node, level: target)

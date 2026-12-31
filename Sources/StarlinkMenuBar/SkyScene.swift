@@ -119,6 +119,11 @@ final class SkyScene {
 
     // MARK: - Updates
 
+    /// Shows or hides the obstruction map's dots. The dome is kept up to date while hidden.
+    func setShowsObstructions(_ on: Bool) {
+        if dome.isHidden == on { dome.isHidden = !on }
+    }
+
     func update(status: DishStatus?, map: ObstructionMap?, animated: Bool = true) {
         // The first update after there was nothing to show snaps into place; only later changes animate.
         // (Animating the first one would swing the terminal in from a default pose.)
@@ -644,6 +649,8 @@ struct SkySceneView: NSViewRepresentable {
     let map: ObstructionMap?
     let constellation: Constellation?
     let observer: Observer
+    let beamOptions: SatelliteBeams.Options
+    let showsObstructions: Bool
     var onRefresh: () -> Void = {}
 
     func makeCoordinator() -> SkyScene { sky }
@@ -674,7 +681,7 @@ struct SkySceneView: NSViewRepresentable {
         if fresh { sky.resetCameraAim(); sky.earth.set(0) }   // the initial view is the dish view
         v.updateElevationLimit()
         sky.update(status: status, map: map)
-        applySatellites(v)
+        applyDisplay(v)
         v.focusAzimuthDeg = sky.alignmentFocusAzimuthDeg
         if fresh { v.restartAutoOrbit() } else { v.resumeAutoOrbit() }
         return v
@@ -683,13 +690,15 @@ struct SkySceneView: NSViewRepresentable {
     func updateNSView(_ v: OrbitingSCNView, context: Context) {
         v.onRefresh = onRefresh
         sky.update(status: status, map: map)
-        applySatellites(v)
+        applyDisplay(v)
         v.focusAzimuthDeg = sky.alignmentFocusAzimuthDeg
     }
 
-    private func applySatellites(_ v: OrbitingSCNView) {
+    private func applyDisplay(_ v: OrbitingSCNView) {
         sky.beams.setConstellation(constellation)
         sky.beams.setObserver(observer)
+        sky.beams.setOptions(beamOptions)
+        sky.setShowsObstructions(showsObstructions)
         v.beamsActive = sky.beams.isActive           // the beams move, so keep drawing while they're shown
     }
 
@@ -735,7 +744,11 @@ final class OrbitingSCNView: SCNView {
     private let earth: EarthView
     /// Satellite beams are showing (they animate).
     var beamsActive = false {
-        didSet { if beamsActive != oldValue { refreshRendering() } }
+        didSet {
+            guard beamsActive != oldValue else { return }
+            refreshRendering()
+            if !beamsActive { needsDisplay = true }   // one more frame, to clear them if the camera is parked
+        }
     }
     /// Keep drawing even while the camera is still: beams animating, or the Earth view (zooming or shown).
     var keepsRendering: Bool { beamsActive || earth.isAnimatingOrOut }
