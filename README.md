@@ -25,7 +25,7 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
     Services; macOS asks for permission the first time. Settings has **Open at login** (registered with
     `SMAppService`, so it shows in System Settings › General › Login Items; it only works from the app
     bundle), checkboxes for what the 3D view shows (**Highlight the primary beam**, **Show secondary beams**
-    and **Show obstructions**, all on by default; without the highlight the closest satellite's beam looks like a
+    and **Show obstructions**, all on by default except the secondary beams; without the highlight the closest satellite's beam looks like a
     secondary one, and with both beam options off the dish view has no beams), **Open Starlink Web UI** (http://192.168.100.1) and **Quit**.
   * Bottom: a latency graph over the last few minutes. Orange bands mark packet loss above 1% and red bands
     above 10%. The line breaks where the link was down.

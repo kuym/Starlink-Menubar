@@ -2,7 +2,7 @@ import Foundation
 import Observation
 
 /// Which parts of the 3D view are drawn, chosen in the settings window and kept in user defaults.
-/// Everything is shown by default.
+/// Everything but the secondary beams (which add clutter) is shown by default.
 @MainActor @Observable
 final class DisplaySettings {
     static let shared = DisplaySettings()
@@ -21,7 +21,7 @@ final class DisplaySettings {
 
     private init() {
         let d = UserDefaults.standard
-        d.register(defaults: [Self.primaryBeamKey: true, Self.secondaryBeamsKey: true, Self.obstructionsKey: true])
+        d.register(defaults: [Self.primaryBeamKey: true, Self.secondaryBeamsKey: false, Self.obstructionsKey: true])
         showPrimaryBeam = d.bool(forKey: Self.primaryBeamKey)
         showSecondaryBeams = d.bool(forKey: Self.secondaryBeamsKey)
         showObstructions = d.bool(forKey: Self.obstructionsKey)
