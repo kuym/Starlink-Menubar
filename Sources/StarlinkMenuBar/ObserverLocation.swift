@@ -40,6 +40,14 @@ final class ObserverLocation: NSObject, CLLocationManagerDelegate {
         super.init()
     }
 
+    /// A given position, whatever has been saved (for the demo).
+    init(latitude: Double, longitude: Double) {
+        self.latitude = latitude
+        self.longitude = longitude
+        isFromSystem = false
+        super.init()
+    }
+
     /// One-shot location request. macOS shows its permission prompt the first time.
     func requestSystemLocation() {
         let m = manager ?? CLLocationManager()

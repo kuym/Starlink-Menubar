@@ -196,6 +196,10 @@ if CommandLine.arguments.contains("--dump") {
         exit(0)
     }
     RunLoop.main.run()
+} else if let i = CommandLine.arguments.firstIndex(of: "--demo") {
+    /// `--demo [file.mp4]` records a 30-second video tour of the popup, with a simulated dish.
+    let path = i + 1 < CommandLine.arguments.count ? CommandLine.arguments[i + 1] : "demo.mp4"
+    DemoMode.run(output: URL(fileURLWithPath: path))
 } else {
     StarlinkMenuBarApp.main()
 }

@@ -251,6 +251,8 @@ struct ObstructionMap: Sendable {
     var maxThetaDeg: Float = 0
     var referenceFrame = 0  // 1 earth, 2 UT
 
+    init() {}
+
     init(_ m: ProtoMessage) {
         rows = Int(m.uint(1) ?? 0)
         cols = Int(m.uint(2) ?? 0)
