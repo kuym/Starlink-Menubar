@@ -3,7 +3,7 @@
 **See how your Starlink is doing from the Mac menu bar, and click for a live 3D view of your dish and the
 satellites above it.**
 
-https://github.com/user-attachments/assets/9f8427b1-8c61-474e-82c2-2cdadca635c2
+https://github.com/user-attachments/assets/e068c135-e125-4871-b225-b9072b7ccf07
 
 ## TL;DR
 
