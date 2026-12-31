@@ -53,10 +53,15 @@ final class SkyScene {
     private let outline = SCNNode()
     private let outlineMaterial = SCNMaterial()
     private let dome = SCNNode()
+    private let groundMaterial = SCNMaterial()
+    /// The compass rose: ticks, letters and the azimuth call-out. Scaled as one, about the middle of the ground.
+    private let compass = SCNNode()
     /// Long radial tick on the compass rose at the dish's azimuth, with an "az° ∡el°" label at its end.
     private let azimuthTick = SCNNode()
+    private let azimuthTickBar = SCNNode()
     private let azimuthLabel = SCNNode()
     private var azimuthLabelText = ""
+    private var azimuthLabelDeg: Float = 0
     /// What to do to align the dish, under the antenna; shown only in the antenna view.
     private let alignLabel = SCNNode()
     private var alignLabelText = ""
@@ -84,6 +89,9 @@ final class SkyScene {
     /// Hidden for longer than this → the next open starts over from the initial view.
     static let resetAfterHiddenSeconds: TimeInterval = 30
     private var hasStatus = false
+    /// False while the popup is closed and until it has drawn its first frame: whatever changed meanwhile (the
+    /// reset to the initial view, the dish's attitude, settings) is then simply how it opens, not animated.
+    var animatesChanges = false
     /// How far off the ideal orientation the dish is, for the outline's colour.
     enum Aiming { case aligned, partly, off }
     private var lastAiming: Aiming?
@@ -97,7 +105,7 @@ final class SkyScene {
 
     /// A fixed view the camera holds instead of orbiting, entered by clicking the antenna, or a cardinal letter or the azimuth call-out.
     enum ViewLock {
-        /// Straight on to the antenna's face, or side-on and closer if it was clicked from the side, without the obstruction map or secondary beams.
+        /// Straight on to the antenna's face, or side-on if it was clicked from the side, close up and without the obstruction map or secondary beams.
         case antenna
         /// Straight down, north up.
         case overhead
@@ -105,6 +113,7 @@ final class SkyScene {
         var glideSeconds: Float { self == .antenna ? 0.5 : 0.8 }
     }
     private(set) var viewLock: ViewLock?
+    private var lockedAim: Aim?
     /// The obstruction map has been clicked away (until it's clicked again).
     private(set) var obstructionsDismissed = false
     static let clickFadeSeconds: TimeInterval = 0.5
@@ -157,14 +166,24 @@ final class SkyScene {
     }
 
     /// Locks the view (nil: unlocks it). `aim` is where its camera will be, for placing the alignment label.
-    func setViewLock(_ l: ViewLock?, aim: Aim? = nil, cameraDistance: Float = SkyScene.cameraDistance) {
-        if l == .antenna, let aim { placeAlignLabel(aim, distance: aim.distance ?? cameraDistance) }
+    func setViewLock(_ l: ViewLock?, aim: Aim? = nil) {
+        if l == .antenna, let aim { placeAlignLabel(aim, distance: aim.distance ?? Self.cameraDistance) }
         antennaSide = l == .antenna ? aim?.side : nil
-        guard l != viewLock else { return }
+        lockedAim = aim
+        guard l != viewLock else {
+            if isFaceOn { fade { placeCompass() } }               // the antenna has turned
+            return
+        }
         viewLock = l
         beams.setSecondaryHidden(l == .antenna)
         fadeDome()
-        Self.fade { alignLabel.opacity = l == .antenna ? 1 : 0 }
+        fade {
+            alignLabel.opacity = l == .antenna ? 1 : 0
+            groundMaterial.diffuse.intensity = isFaceOn ? Self.faceOnGroundLevel : 1
+            placeCompass()
+            placeAzimuthTick()
+            placeAzimuthLabel()
+        }
     }
 
     func toggleObstructions() {
@@ -172,11 +191,31 @@ final class SkyScene {
         fadeDome()
     }
 
-    private func fadeDome() { Self.fade { dome.opacity = domeOpacity } }
+    /// The compass's size and place: on the ground, except in the face-on view, where it's smaller and lifted (across
+    /// the line of sight) until its near edge clears the latency graph: by 34 pt at 69° elevation, which also centres
+    /// it on the antenna. No further than that, or its label would run into the antenna's when the dish points low.
+    private func placeCompass() {
+        let ground = SIMD3<Float>(0, Self.groundY, 0)
+        var middle = ground, scale: Float = 1
+        if isFaceOn, let aim = lockedAim {
+            scale = Self.faceOnCompassScale
+            let sight = Self.direction(azDeg: aim.azDeg, elDeg: aim.elDeg), down = ground - Self.terminalCenter
+            let up = Self.direction(azDeg: aim.azDeg, elDeg: aim.elDeg + 90)
+            let el = aim.elDeg * .pi / 180, radius = (Self.compassRadius + Self.shortTickLength / 2) * scale
+            // With the compass centred on the line of sight, how far its near edge has to drop to reach that place.
+            let edgeDepth = (aim.distance ?? Self.cameraDistance) - simd_dot(down, sight) - radius * cos(el)
+            let drop = Self.faceOnCompassEdge * edgeDepth - radius * sin(el)
+            middle = Self.terminalCenter + sight * simd_dot(down, sight) - up * max(0, min(-simd_dot(down, up), drop))
+        }
+        compass.simdScale = SIMD3(repeating: scale)
+        compass.simdPosition = middle - ground * scale
+    }
 
-    private static func fade(_ change: () -> Void) {
+    private func fadeDome() { fade { dome.opacity = domeOpacity } }
+
+    private func fade(_ change: () -> Void) {
         SCNTransaction.begin()
-        SCNTransaction.animationDuration = clickFadeSeconds
+        SCNTransaction.animationDuration = animatesChanges ? Self.clickFadeSeconds : 0
         SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
         change()
         SCNTransaction.commit()
@@ -197,8 +236,19 @@ final class SkyScene {
 
     /// Clicking the antenna from more than this far round (azimuth) from its boresight views it from the side.
     static let sideOnBeyondDeg: Float = 60
-    /// The side-on view is this much closer, so the antenna looks this much bigger.
+    /// The antenna views are this much closer, so the antenna looks this much bigger.
     static let sideOnMagnification: Float = 3
+    static let faceOnMagnification: Float = 2.25
+    /// Brightness of the light on the ground in the face-on view, where it's right behind the antenna.
+    static let faceOnGroundLevel: CGFloat = 0.3
+    /// Size of the compass rose in the face-on view, which brings it into the frame.
+    static let faceOnCompassScale: Float = 0.62
+    /// Where the near (bottom) edge of the compass shows in the face-on view: 172 pt below the antenna's centre, 11 pt
+    /// above the latency graph. As a tangent (the view is 400 pt wide, with a 36.85° field of view: 600 pt per unit).
+    static let faceOnCompassEdge: Float = 172.0 / 600
+    /// Where the azimuth label goes in the face-on view, on the full-size compass (radius 1).
+    static let faceOnAzimuthLabelRadius: Float = 0.78
+    private var isFaceOn: Bool { viewLock == .antenna && antennaSide == nil }
     /// The side the antenna is being viewed from, in the side-on view.
     private(set) var antennaSide: Float?
 
@@ -210,26 +260,28 @@ final class SkyScene {
         return abs(off) > Self.sideOnBeyondDeg ? (off > 0 ? 1 : -1) : nil
     }
 
-    /// The camera for a locked view. `distance` is the orbit's; `side` is for the antenna (nil = face on).
-    func aim(for l: ViewLock, distance: Float, side: Float? = nil) -> Aim? {
+    /// The camera for a locked view. `side` is for the antenna (nil = face on).
+    func aim(for l: ViewLock, side: Float? = nil) -> Aim? {
         switch l {
         case .overhead:
             return Aim(azDeg: 180, elDeg: AutoOrbit.overheadElevationDeg)     // from a hair south of straight up: north is up
         case .antenna:
             guard let axes = dishAxes else { return nil }
-            if let side, let boresight = Self.boresightAzimuthDeg(axes) {
+            var aim = Aim(azDeg: 0, elDeg: 0, distance: Self.cameraDistance / Self.faceOnMagnification,
+                          lift: Self.terminalCenter.y - Self.orbitCenter.y)
+            let boresight = Self.boresightAzimuthDeg(axes)
+            if let side, let boresight {
                 // Level with the antenna and square to its boresight, so its face is edge-on and its tilt true.
-                return Aim(azDeg: boresight + 90 * side, elDeg: 0, distance: distance / Self.sideOnMagnification,
-                           lift: Self.terminalCenter.y - Self.orbitCenter.y, side: side)
+                aim.azDeg = boresight + 90 * side
+                aim.side = side
+                aim.distance = Self.cameraDistance / Self.sideOnMagnification
+            } else {
+                // Out along the boresight. Facing straight up there's no azimuth: put the top of the face at the top.
+                aim.azDeg = boresight ?? atan2(-axes.columns.1.x, axes.columns.1.z) * 180 / .pi
+                let el = asin(max(-1, min(1, axes.columns.2.y))) * 180 / .pi
+                aim.elDeg = min(AutoOrbit.overheadElevationDeg, max(AutoOrbit.minElevationDeg(earthView: false), el))
             }
-            // On the line out of the middle of the face, where it meets the camera's sphere about the pivot.
-            let b = axes.columns.2, o = Self.terminalCenter - Self.orbitCenter
-            let ob = simd_dot(o, b)
-            let p = o + b * (-ob + max(0, ob * ob - simd_length_squared(o) + distance * distance).squareRoot())
-            let el = atan2(p.y, simd_length(SIMD2(p.x, p.z))) * 180 / .pi
-            // Facing straight up there's no azimuth: put the top of the face at the top.
-            let az = Self.boresightAzimuthDeg(axes) ?? atan2(-axes.columns.1.x, axes.columns.1.z) * 180 / .pi
-            return Aim(azDeg: az, elDeg: min(AutoOrbit.overheadElevationDeg, max(AutoOrbit.minElevationDeg(earthView: false), el)))
+            return aim
         }
     }
 
@@ -285,6 +337,9 @@ final class SkyScene {
     }
 
     // For `clickTarget`.
+    /// A compass point's place in the scene, given its place on the full-size compass.
+    func onCompass(_ p: SIMD3<Float>) -> SIMD3<Float> { compass.simdPosition + p * compass.simdScale }
+
     static func cardinalPosition(azDeg: Float) -> SIMD3<Float> {
         direction(azDeg: azDeg, elDeg: 0) * compassRadius + SIMD3(0, groundY + 0.06, 0)
     }
@@ -302,13 +357,13 @@ final class SkyScene {
     func azimuthCallout(facing camera: SCNNode) -> [SIMD3<Float>]? {
         guard !azimuthTick.isHidden, let text = azimuthLabel.geometry else { return nil }
         let (lo, hi) = text.boundingBox
-        let right = camera.simdWorldRight * Float(hi.x - lo.x) / 2 * azimuthLabel.simdScale.x
-        let up = camera.simdWorldUp * Float(hi.y - lo.y) / 2 * azimuthLabel.simdScale.y
-        let c = azimuthLabel.simdPosition
+        let right = camera.simdWorldRight * Float(hi.x - lo.x) / 2 * azimuthLabel.simdScale.x * compass.simdScale.x
+        let up = camera.simdWorldUp * Float(hi.y - lo.y) / 2 * azimuthLabel.simdScale.y * compass.simdScale.y
+        let c = onCompass(azimuthLabel.simdPosition)
         let out = azimuthTick.simdOrientation.act(SIMD3(0, 0, -1))
-        let r0 = Self.compassRadius - Self.shortTickLength / 2, ground = SIMD3<Float>(0, Self.groundY, 0)
+        let r0 = azimuthTickInnerRadius, ground = SIMD3<Float>(0, Self.groundY, 0)
         return [c - right - up, c + right - up, c + right + up, c - right + up,
-                ground + out * r0, ground + out * (r0 + Self.azimuthTickLength)]
+                onCompass(ground + out * r0), onCompass(ground + out * (r0 + Self.azimuthTickLength))]
     }
 
     /// The antenna's boresight while the obstruction map can be clicked (whether or not it's clicked away).
@@ -319,6 +374,7 @@ final class SkyScene {
     func update(status: DishStatus?, map: ObstructionMap?, animated: Bool = true) {
         // The first update after there was nothing to show snaps into place; only later changes animate.
         // (Animating the first one would swing the terminal in from a default pose.)
+        let animated = animated && animatesChanges
         let snap = !animated || !hasStatus
         hasStatus = status != nil
         SCNTransaction.begin()
@@ -625,7 +681,7 @@ final class SkyScene {
 
     private func buildGround() {
         let plane = SCNPlane(width: 12, height: 12)
-        let m = SCNMaterial()
+        let m = groundMaterial
         m.lightingModel = .lambert
         m.diffuse.contents = NSColor(white: 0.55, alpha: 1)
         m.emission.contents = Self.background            // unlit ground blends into the background
@@ -676,7 +732,8 @@ final class SkyScene {
             tick.simdEulerAngles.y = -az * .pi / 180
             ticks.addChildNode(tick)
         }
-        dishRoot.addChildNode(ticks.flattenedClone())
+        compass.addChildNode(ticks.flattenedClone())
+        dishRoot.addChildNode(compass)
 
         for (label, az) in [("N", Float(0)), ("E", 90), ("S", 180), ("W", 270)] {
             let text = SCNText(string: label, extrusionDepth: 0)
@@ -693,7 +750,7 @@ final class SkyScene {
             node.scale = SCNVector3(0.014, 0.014, 0.014)
             node.simdPosition = Self.cardinalPosition(azDeg: az)
             node.constraints = [SCNBillboardConstraint()]
-            dishRoot.addChildNode(node)
+            compass.addChildNode(node)
         }
     }
 
@@ -718,19 +775,18 @@ final class SkyScene {
         m.lightingModel = .constant
         m.diffuse.contents = NSColor(white: 0.95, alpha: 1)
         // A pivot node turned to the azimuth; the tick and label sit along its local −z (north at az 0).
-        let r0 = Self.compassRadius - Self.shortTickLength / 2           // starts where the short ticks start
         let box = SCNBox(width: 0.009, height: 0.002, length: CGFloat(Self.azimuthTickLength), chamferRadius: 0)
         box.materials = [m]
-        let tick = SCNNode(geometry: box)
-        tick.simdPosition = SIMD3(0, Self.groundY + 0.003, -(r0 + Self.azimuthTickLength / 2))
-        azimuthTick.addChildNode(tick)
+        azimuthTickBar.geometry = box
+        azimuthTick.addChildNode(azimuthTickBar)
+        placeAzimuthTick()
         azimuthTick.isHidden = true
-        dishRoot.addChildNode(azimuthTick)
+        compass.addChildNode(azimuthTick)
 
         azimuthLabel.scale = SCNVector3(0.0085, 0.0085, 0.0085)
         azimuthLabel.constraints = [SCNBillboardConstraint()]
         azimuthLabel.isHidden = true
-        dishRoot.addChildNode(azimuthLabel)
+        compass.addChildNode(azimuthLabel)
 
         alignLabel.constraints = [SCNBillboardConstraint()]
         alignLabel.opacity = 0
@@ -738,15 +794,33 @@ final class SkyScene {
         dishRoot.addChildNode(alignLabel)
     }
 
+    /// The azimuth tick's inner end: where the short ticks start, reaching outward. In the face-on view it reaches
+    /// inward from where they end instead, to the label inside the ring.
+    private var azimuthTickInnerRadius: Float {
+        let half = Self.shortTickLength / 2
+        return isFaceOn ? Self.compassRadius + half - Self.azimuthTickLength : Self.compassRadius - half
+    }
+
+    private func placeAzimuthTick() {
+        azimuthTickBar.simdPosition = SIMD3(0, Self.groundY + 0.003, -(azimuthTickInnerRadius + Self.azimuthTickLength / 2))
+    }
+
+    /// Centred just beyond the tick's outer end, so it reads clearly from any orbit angle; in the face-on view, which
+    /// has it at the bottom of the window, just inside the ring and clear of the latency graph.
+    private func placeAzimuthLabel() {
+        let end = Self.compassRadius - Self.shortTickLength / 2 + Self.azimuthTickLength
+        let radius = isFaceOn ? Self.faceOnAzimuthLabelRadius : end + 0.2
+        let pos = Self.direction(azDeg: azimuthLabelDeg, elDeg: 0) * radius + SIMD3(0, Self.groundY + 0.04, 0)
+        if simd_distance(azimuthLabel.simdPosition, pos) > 0.002 { azimuthLabel.simdPosition = pos }
+    }
+
     private func updateAzimuthTick(_ a: DishStatus.Alignment) {
         let az = (a.azimuthDeg.truncatingRemainder(dividingBy: 360) + 360).truncatingRemainder(dividingBy: 360)
         if azimuthTick.isHidden { azimuthTick.isHidden = false; azimuthLabel.isHidden = false }
         let yaw = -az * .pi / 180
         if abs(azimuthTick.simdEulerAngles.y - yaw) > 0.002 { azimuthTick.simdEulerAngles.y = yaw }
-        // Label centred just beyond the tick's outer end, so it reads clearly from any orbit angle.
-        let end = Self.compassRadius - Self.shortTickLength / 2 + Self.azimuthTickLength
-        let pos = Self.direction(azDeg: az, elDeg: 0) * (end + 0.2) + SIMD3(0, Self.groundY + 0.04, 0)
-        if simd_distance(azimuthLabel.simdPosition, pos) > 0.002 { azimuthLabel.simdPosition = pos }
+        azimuthLabelDeg = az
+        placeAzimuthLabel()
 
         let text = "\(Int(az.rounded()) % 360)° ∡\(Int(a.elevationDeg.rounded()))°"
         guard text != azimuthLabelText else { return }
@@ -836,7 +910,7 @@ final class SkyScene {
 
 // MARK: - SwiftUI wrapper
 
-/// Interactive view of `SkyScene`: drag to orbit, scroll/pinch to zoom, click the antenna, a cardinal letter, the azimuth
+/// Interactive view of `SkyScene`: drag to orbit, pinch to zoom in, click the antenna, a cardinal letter, the azimuth
 /// call-out or the obstruction map (see `OrbitingSCNView.click`).
 struct SkySceneView: NSViewRepresentable {
     let sky: SkyScene
@@ -853,6 +927,7 @@ struct SkySceneView: NSViewRepresentable {
     func makeNSView(context: Context) -> OrbitingSCNView {
         let v = OrbitingSCNView(frame: .zero, target: sky.cameraTarget, orbit: sky.autoOrbit, earth: sky.earth)
         v.sky = sky
+        sky.animatesChanges = false                                    // until the first frame
         sky.toggleZoom = { [weak v] in v?.toggleZoom() }       // for the HUD's satellite and signal meter
         v.scene = sky.scene
         v.pointOfView = sky.cameraNode
@@ -907,6 +982,7 @@ struct SkySceneView: NSViewRepresentable {
 
     static func dismantleNSView(_ v: OrbitingSCNView, coordinator sky: SkyScene) {
         sky.hiddenAt = Date()
+        sky.animatesChanges = false
         v.suspendAutoOrbit()
         v.isPlaying = false
         v.scene = nil
@@ -956,7 +1032,7 @@ final class OrbitingSCNView: SCNView {
         }
     }
     /// Keep drawing even while the camera is still: beams animating, the Earth view (zooming or
-    /// shown), the camera backing out of the side-on antenna view, or a drag the render loop applies.
+    /// shown), the camera backing out of a locked view, or a drag the render loop applies.
     var keepsRendering: Bool { beamsActive || earth.isAnimatingOrOut || orbit.isReturning || (dragging && ownsDrag) }
     private var zoomTimer: Timer?
 
@@ -1007,16 +1083,10 @@ final class OrbitingSCNView: SCNView {
         }
     }
 
-    /// The orbit's camera distance: where the camera is, unless it's in (or on its way back from) a closer view.
-    private var restingDistance: Float {
-        orbit.restingDistance ?? pointOfView.map { simd_distance($0.simdPosition, orbit.pivot) } ?? SkyScene.cameraDistance
-    }
-
     private func lockView(_ l: SkyScene.ViewLock, side: Float? = nil) {
-        let distance = restingDistance
-        guard let sky, let aim = sky.aim(for: l, distance: distance, side: side) else { return }
+        guard let sky, let aim = sky.aim(for: l, side: side) else { return }
         cancelStillWait()
-        sky.setViewLock(l, aim: aim, cameraDistance: distance)
+        sky.setViewLock(l, aim: aim)
         lockAim = aim
         orbit.setMode(.glide(aim, seconds: l.glideSeconds))
         rendersContinuously = true
@@ -1032,7 +1102,7 @@ final class OrbitingSCNView: SCNView {
     /// Keeps facing the antenna if it turns while the view is locked to it.
     func followAntenna() {
         guard let sky, sky.viewLock == .antenna,
-              let aim = sky.aim(for: .antenna, distance: restingDistance, side: sky.antennaSide) else { return }
+              let aim = sky.aim(for: .antenna, side: sky.antennaSide) else { return }
         if let old = lockAim, abs(old.elDeg - aim.elDeg) < 0.5,
            abs(remainder(old.azDeg - aim.azDeg, 360)) * cos(aim.elDeg * .pi / 180) < 0.5 { return }
         lockView(.antenna, side: sky.antennaSide)
@@ -1074,6 +1144,11 @@ final class OrbitingSCNView: SCNView {
     private var lockAim: SkyScene.Aim?
     private var pressLocation: NSPoint?
     private var lastDragLocation = NSPoint.zero
+    /// Magnification so far in the current pinch, and whether it has closed an antenna view.
+    private var pinchTotal: CGFloat = 0
+    private var pinchLeftView = false
+    /// How far a pinch has to zoom out to leave an antenna view: enough not to happen by accident.
+    static let pinchToLeave: CGFloat = 0.05
     /// The last click hid or showed the obstruction map: undone if it turns out to start a double-click.
     private var clickToggledObstructions = false
     /// A press that moves less than this (points) is a click, not a drag.
@@ -1111,6 +1186,7 @@ final class OrbitingSCNView: SCNView {
                 MainActor.assumeIsolated {
                     guard let self, !self.announcedFirstFrame, let w = self.window else { return }
                     self.announcedFirstFrame = true
+                    self.sky?.animatesChanges = true
                     NotificationCenter.default.post(name: .skySceneDidRenderFirstFrame, object: w)
                 }
             }
@@ -1332,7 +1408,15 @@ final class OrbitingSCNView: SCNView {
             waitForStillThenOrbit()
         case .magnify:
             guard inside else { return true }
-            if sky?.viewLock == nil {        // a locked view zooms without unlocking
+            if event.phase.contains(.began) { pinchTotal = 0; pinchLeftView = false }
+            pinchTotal += event.magnification
+            if sky?.viewLock == .antenna {
+                // The antenna views have a fixed zoom: zooming out leaves them, zooming in does nothing.
+                if pinchTotal < -Self.pinchToLeave { pinchLeftView = true; unlockView() }
+                return false
+            }
+            if pinchLeftView { return false }         // the rest of that pinch, which would hold up the orbit
+            if sky?.viewLock == nil {        // the overhead view zooms without unlocking
                 pauseOrbit()
                 waitForStillThenOrbit()
             }
@@ -1397,10 +1481,8 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
     private var elVel: Float = 0
     /// Velocity as the current mode began, for `.glide` and `.orbit` to blend out of.
     private var entryVel = SIMD2<Float>(0, 0)
-    /// How far above `target` the camera is aimed (non-zero only in, or leaving, the side-on antenna view).
+    /// How far above `target` the camera is aimed (non-zero only in, or leaving, the antenna views).
     private var lift: Float = 0
-    /// The orbit's distance, kept from the start of a glide until the camera is back there.
-    private var homeDistance: Float?
     /// Time into, and eased progress (0…1) of, the way back there (see `returnHome`); nil = not on the way.
     private var returnElapsed: Float?
     /// Drag movement waiting for the next frame (see `turn`).
@@ -1430,16 +1512,10 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         return target + SIMD3(0, lift, 0)
     }
 
-    var restingDistance: Float? {
-        lock.lock(); defer { lock.unlock() }
-        return homeDistance
-    }
-
     /// Starts backing out of a closer view to the orbit's distance and centre. It runs alongside any mode,
     /// including a drag, so leaving the view always zooms out straight away.
     func returnHome() {
         lock.lock(); defer { lock.unlock() }
-        guard homeDistance != nil else { return }
         returnElapsed = 0
         returnProgress = 0
     }
@@ -1458,15 +1534,25 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         pendingZoom += magnification
     }
 
+    /// How much bigger than at the default distance a pinch can make things look. It can't zoom out past the default.
+    static let maxPinchMagnification: Float = 2.5
+    /// The closest a pinch can bring the camera.
+    static func closestDistance(earthView: Bool) -> Float {
+        let far = SkyScene.cameraDistance, m = maxPinchMagnification
+        guard earthView else { return far / m }
+        // The globe's outline has radius R / √(d² − R²) on screen (it's the sphere's tangent cone, not its middle).
+        let r2 = EarthView.radius * EarthView.radius
+        return (r2 + (far * far - r2) / (m * m)).squareRoot()
+    }
+
     /// The camera's distance after a pinch. In the Earth view it's the height above the surface that scales, so the
-    /// surface grows with the fingers and the camera stays outside the satellites; in the dish view, the distance
-    /// from the scene's centre, at SceneKit's rate.
+    /// surface grows with the fingers; in the dish view, the distance from the scene's centre, at SceneKit's rate.
     static func zoomed(_ distance: Float, by magnification: Float, earthView: Bool) -> Float {
         let floor = earthView ? EarthView.radius : 0
-        let closest = earthView ? EarthView.radius + 0.1 : 0.6
-        return min(maxDistance, max(closest, floor + (distance - floor) * exp(-magnification * (earthView ? 1 : 2))))
+        let new = floor + (distance - floor) * exp(-magnification * (earthView ? 1 : 2))
+        // (Never pushed by the limits from wherever it already is.)
+        return min(max(SkyScene.cameraDistance, distance), max(min(closestDistance(earthView: earthView), distance), new))
     }
-    static let maxDistance: Float = 8
 
     var isReturning: Bool {
         lock.lock(); defer { lock.unlock() }
@@ -1477,8 +1563,9 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
     func recenter() {
         lock.lock(); defer { lock.unlock() }
         lift = 0
-        homeDistance = nil
         returnElapsed = nil
+        pendingTurn = .zero
+        pendingZoom = 0
     }
 
     var currentMode: Mode {
@@ -1558,19 +1645,28 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         // Gestures first, so they don't count toward the velocity below.
         az0 += pendingTurn.x
         el0 = min(elRange.upperBound, max(elRange.lowerBound, el0 + pendingTurn.y))
-        if pendingZoom != 0 { dist = Self.zoomed(dist, by: pendingZoom, earthView: earthView) }
+        if pendingZoom != 0 { 
+            dist = Self.zoomed(dist, by: pendingZoom, earthView: earthView)
+        }
         pendingTurn = .zero
         pendingZoom = 0
         var el = el0, az = az0
         var parked = false
-        if let t = returnElapsed, let home = homeDistance {
+        let home = SkyScene.cameraDistance
+        /// Undoes any pinch zoom as the camera starts moving by itself again, like the elevation.
+        func unzoom(_ envelope: Float) {
+            guard returnElapsed == nil else { return }
+            dist += (home - dist) * (1 - exp(-dt / Self.easeSeconds)) * envelope
+            if abs(home - dist) < 1e-3 { dist = home }
+        }
+        if let t = returnElapsed {
             let e = Self.smootherstep((t + dt) / Self.returnSeconds)
             let k = e >= 1 ? 1 : (e - returnProgress) / (1 - returnProgress)
             dist += (home - dist) * k
             lift -= lift * k
             returnElapsed = t + dt
             returnProgress = e
-            if e >= 1 { homeDistance = nil; returnElapsed = nil }
+            if e >= 1 { returnElapsed = nil }
         }
 
         switch mode {
@@ -1588,12 +1684,11 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
             let envelope = Self.smootherstep(elapsed / Self.rampSeconds)
             el += (Self.elevationDeg * rad - el) * (1 - exp(-dt / Self.easeSeconds)) * envelope
             az += Self.speedDegPerSec * rad * envelope * dt
+            unzoom(envelope)
             let carry = entryVel * exp(-elapsed / Self.carrySeconds) * dt
             az += carry.x
             el += carry.y
         case let .glide(aim, seconds):
-            let home = homeDistance ?? dist
-            homeDistance = home
             // Run out the velocity it started with (so there's no kick), and each frame close the same eased
             // fraction of whatever gap remains, which lands exactly on the target at the end.
             let t = min(1, elapsed / seconds), e = Self.smootherstep(t)
@@ -1609,6 +1704,7 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
             if t >= 1 { mode = .idle; parked = true }
         case let .focus(targetAz, targetEl):
             let envelope = Self.smootherstep(elapsed / Self.focusRampSeconds)
+            unzoom(envelope)
             let w = Self.focusStiffness, pull = Self.focusMaxPullDeg * rad
             var dAz = remainder(targetAz * rad - az, 2 * .pi)          // shortest way round
             var dEl = targetEl * rad - el
@@ -1620,7 +1716,7 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
             dAz = remainder(targetAz * rad - az, 2 * .pi)
             dEl = targetEl * rad - el
             let near = Self.focusParkDeg * rad
-            if homeDistance == nil, abs(dAz) < near, abs(dEl) < near, abs(azVel) < near, abs(elVel) < near {
+            if dist == home, returnElapsed == nil, abs(dAz) < near, abs(dEl) < near, abs(azVel) < near, abs(elVel) < near {
                 az = targetAz * rad
                 el = targetEl * rad
                 mode = .idle

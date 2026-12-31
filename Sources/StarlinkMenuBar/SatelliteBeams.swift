@@ -179,6 +179,7 @@ final class SatelliteBeams: @unchecked Sendable {
             next = sample(constellation, observer, at: prevTime + 1)
         }
         let f = Float(max(0, min(1, now - prevTime)))
+        let reopened = now - (lastFrameTime ?? now) > 1                  // the popup was closed: nothing to ease from
         let dt = Float(min(0.25, max(0, now - (lastFrameTime ?? now))))
         lastFrameTime = now
 
@@ -195,7 +196,7 @@ final class SatelliteBeams: @unchecked Sendable {
 
         let origin = SkyScene.terminalCenter + boresight * (SkyScene.terminalThickness / 2)
         // A settings change applies at once; handovers between satellites and `secondaryHidden` ease.
-        let snap = options != seenOptions
+        let snap = options != seenOptions || reopened
         seenOptions = options
         var shown = Set<Int>()
         frameBeams.removeAll(keepingCapacity: true)

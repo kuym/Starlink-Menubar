@@ -28,7 +28,7 @@ extension SkyScene {
             if projected.count == corners.count, Self.distance(p, toHullOf: projected) <= Self.clickSlack { return .antenna }
         }
         for az: Float in [0, 90, 180, 270] {
-            if let c = project(Self.cardinalPosition(azDeg: az)), simd_distance(c, p) <= Self.cardinalClickRadius { return .cardinal }
+            if let c = project(onCompass(Self.cardinalPosition(azDeg: az))), simd_distance(c, p) <= Self.cardinalClickRadius { return .cardinal }
         }
         if let outline = azimuthCallout(facing: camera) {
             let projected = outline.compactMap(project)

@@ -44,7 +44,7 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
   boresight are hidden (below 22.5° elevation above the antenna face, outside its field of view). Drag to orbit (around a point 0.19 above the ground; with a
   fixed shift-lens offset this keeps the dome centred above the latency graph both from overhead and at the
   30° orbit),
-  scroll to zoom. A released drag coasts and slows smoothly to rest (custom inertia: SceneKit's own stops
+  pinch to zoom in, up to 2.5× (never out past the default); the zoom eases back when the orbit resumes. A released drag coasts and slows smoothly to rest (custom inertia: SceneKit's own stops
   abruptly). When the popup opens, and once the camera has been still for 1 s after a gesture, the camera eases to 30° elevation and slowly circles the vertical axis. It starts from rest
   with zero velocity and acceleration, reaching 5°/s over 3.5 s. It renders continuously while it moves or while satellite beams are shown.
   At launch, and when the popup reopens after being hidden for more than 30 s, the view starts 45°
@@ -52,7 +52,7 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
   first seconds. After a shorter close, the camera carries on from the same angle and angular velocity. Its
   motion is frozen while hidden, not simulated.
 - **Clicks in the dish view** (`SkyClicks.swift`), in this order of precedence:
-  * *The antenna*: the camera moves (0.5 s, eased) to look straight on to its face, and the obstruction map and
+  * *The antenna*: the camera moves (0.5 s, eased) to look straight on to its face, 2.25 times closer, with the light on the ground dimmed to 30% and the compass shrunk to 62% and lifted clear of the latency graph (its azimuth tick and label move inside the ring), and the obstruction map and
     secondary beams fade out. If the camera is more than 60° of azimuth from the boresight, it goes to a side-on view
     instead, level with the antenna, on the side it was already on and three times closer. (From the overhead view it
     always goes face-on.) A label under the antenna says how to correct the larger of the azimuth and elevation errors:
@@ -62,8 +62,9 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
   * *The obstruction map*: fades it out; click where it was to bring it back. (Not in the antenna view, which hides it.)
 
   Both locked views hold until then, or until a drag starts, after which the orbit resumes once the camera is still
-  as usual. Leaving the side-on view
-  zooms back out straight away (0.8 s), however it is left. Scrolling zooms them without leaving. Zooming to the Earth view also leaves them.
+  as usual. Leaving either
+  antenna view zooms back out straight away (0.8 s), however it is left. Pinching to zoom out
+  also leaves the antenna views (zooming in does nothing there); the overhead view zooms without leaving. Zooming to the Earth view also leaves them.
 - **Satellite beams.** A beam runs from the centre of the dish's face toward every Starlink satellite in its
   field of view, on past the dome and off the edge of the view: within the same 67.5° cone around the boresight as the dots, and at least 25° above the
   horizon (Starlink's minimum elevation). The closest satellite's beam is white at full strength and blooms;
@@ -71,7 +72,7 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
   the field of view. The dish talks to one satellite at a time and doesn't say which, so these are the
   candidates it could use, not its actual link.
 - **Earth view** (`EarthView.swift`). Dragging moves the globe's surface with the pointer at any zoom. Pinch to
-  zoom, down to just above the satellites. (macOS doesn't send pinches to a menu bar popup
+  zoom in, until the globe looks 2.5× bigger. (macOS doesn't send pinches to a menu bar popup
   otherwise, so the app is explicitly made active while the popup shows the 3D view, and focus goes back when it closes.) Double-click to zoom out: the dish scene shrinks into its spot on a globe
   while the globe shrinks into view, and double-click again to zoom back in. Each zoom is a single eased
   (smootherstep) 1 s move, and a double-click mid-zoom turns it round. The globe is dark, with low-poly
