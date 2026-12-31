@@ -204,11 +204,14 @@ final class EarthView: @unchecked Sendable {
     // MARK: Frame (render thread)
 
     /// Advances the zoom, then animates the dish view's beams and (when it shows) the Earth view.
-    func renderFrame(camera: SCNNode, date: Date = Date()) {
+    /// `lift` is how far above the orbit's centre the camera is aimed; returns it as the zoom leaves it.
+    @discardableResult
+    func renderFrame(camera: SCNNode, lift: Float = 0, date: Date = Date()) -> Float {
+        var lift = lift
         let (constellation, observer) = beams.inputs
         orient(observer)
         let pivot = SkyScene.orbitCenter
-        var rel = camera.simdPosition - pivot
+        var rel = camera.simdPosition - pivot - SIMD3(0, lift, 0)
         let cameraAz = atan2(rel.x, -rel.z) * 180 / .pi
 
         lock.lock()
@@ -235,8 +238,10 @@ final class EarthView: @unchecked Sendable {
                 let flat = SIMD3(rel.x, 0, rel.z)
                 let h = simd_length(flat) > 1e-6 ? simd_normalize(flat) : SIMD3<Float>(0, 0, 1)
                 rel = (h * cos(newEl) + SIMD3(0, sin(newEl), 0)) * newDist
-                camera.simdPosition = pivot + rel
-                camera.simdLook(at: pivot, up: SIMD3(0, 1, 0), localFront: SIMD3(0, 0, -1))
+                lift *= 1 - k
+                let aim = pivot + SIMD3(0, lift, 0)
+                camera.simdPosition = aim + rel
+                camera.simdLook(at: aim, up: SIMD3(0, 1, 0), localFront: SIMD3(0, 0, -1))
                 if let lens = camera.camera {
                     lens.fieldOfView += (SkyScene.cameraFieldOfView - lens.fieldOfView) * CGFloat(k)
                 }
@@ -255,7 +260,7 @@ final class EarthView: @unchecked Sendable {
             // Back in the dish view: hand the turn over to the camera (turn it back by the same amount, so
             // nothing visibly moves), leaving the dish scene unturned for its compass-based camera moves.
             let q = simd_quatf(angle: yaw * .pi / 180, axis: SIMD3(0, 1, 0))      // azimuth −yaw
-            camera.simdPosition = pivot + q.act(rel)
+            camera.simdPosition = pivot + SIMD3(0, lift, 0) + q.act(rel)
             camera.simdOrientation = q * camera.simdOrientation
             yaw = 0
         }
@@ -266,11 +271,12 @@ final class EarthView: @unchecked Sendable {
 
         let dishCam = simd_mul(simd_inverse(dishRoot.simdTransform), SIMD4(cam, 1))
         beams.renderFrame(cameraPosition: SIMD3(dishCam.x, dishCam.y, dishCam.z), date: date)
-        guard !earthRoot.isHidden else { return }
+        guard !earthRoot.isHidden else { return lift }
         updateSatellites(constellation, at: date)
         updateStars(camera: cam, date: date)
         let earthCam = simd_mul(simd_inverse(earthRoot.simdTransform), SIMD4(cam, 1))
         updateBeams(observer, camera: SIMD3(earthCam.x, earthCam.y, earthCam.z))
+        return lift
     }
 
     /// Lays out both scenes for zoom level `z`.
@@ -455,7 +461,8 @@ final class EarthView: @unchecked Sendable {
         return m
     }()
 
-    /// The dish view's beams, from the dish's spot on the globe out to their satellites, at the same strengths.
+    /// The dish view's beams, from the dish's spot on the globe out to their satellites. The secondary beams always
+    /// show here, whatever the settings say.
     private func updateBeams(_ observer: Observer?, camera: SIMD3<Float>) {
         var used = 0
         if let observer {

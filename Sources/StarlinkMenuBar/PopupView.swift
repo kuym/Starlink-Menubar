@@ -552,6 +552,7 @@ private struct WindowVisibilityReader: NSViewRepresentable {
             let visible = window.map { $0.isVisible && $0.occlusionState.contains(.visible) } ?? false
             guard visible != last else { return }
             last = visible
+            if visible { if waitsForScene() { takeFocus() } } else { returnFocus() }
             // Like the system's own menu bar menus (battery, Wi-Fi…): appear at once, fade out when dismissed.
             // The window is reused, so set how it should animate next: instant ordering in while hidden, the
             // standard fade for ordering out while shown.
@@ -575,6 +576,33 @@ private struct WindowVisibilityReader: NSViewRepresentable {
             }
             // Defer: this can fire during a SwiftUI update pass.
             DispatchQueue.main.async { [onChange] in onChange?(visible) }
+        }
+
+        /// The app that was active when the popup opened.
+        private var previousApp: NSRunningApplication?
+        /// Closing by a click on another app activates that one; give it time to before handing focus back.
+        static let returnFocusDelay: TimeInterval = 0.15
+
+        /// Makes this the active app while the 3D view is open: without it macOS doesn't deliver trackpad pinches
+        /// to the popup (just an empty, cancelled scroll). Asked for every time: as a menu bar popup opens,
+        /// `NSApp.isActive` is already true, but the pinches still don't come.
+        private func takeFocus() {
+            let front = NSWorkspace.shared.frontmostApplication
+            previousApp = front == .current ? nil : front
+            NSApp.activate(ignoringOtherApps: true)
+            window?.makeKey()
+        }
+
+        /// Hands focus back when the popup closes, unless it has already gone elsewhere (another app was clicked,
+        /// the popup was reopened, or Settings was opened).
+        private func returnFocus() {
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.returnFocusDelay) { [weak self] in
+                guard let self, last == false, let app = previousApp else { return }
+                previousApp = nil
+                guard NSWorkspace.shared.frontmostApplication == .current, !NSApp.windows.contains(where: { $0.isVisible && $0.styleMask.contains(.titled) }) else { return }
+                NSApp.yieldActivation(to: app)
+                app.activate()
+            }
         }
 
         private func fadeIn() {

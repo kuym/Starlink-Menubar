@@ -40,11 +40,11 @@ final class SatelliteBeams: @unchecked Sendable {
     /// that a satellite is outside the dish's field of view however the antenna is tilted.
     static let minElevationDeg: Float = 25
 
-    /// Which beams to draw (from the settings window).
+    /// Which beams the dish view draws (from the settings window). The Earth view always has the secondary ones.
     struct Options: Equatable, Sendable {
         /// Highlight the closest satellite's beam; when off, it's drawn like the others.
         var primary = true
-        /// Draw the other satellites' beams. With both off, there are no beams at all.
+        /// Draw the other satellites' beams. With both off, the dish view has no beams at all.
         var secondary = true
         var drawsAny: Bool { primary || secondary }
     }
@@ -52,6 +52,7 @@ final class SatelliteBeams: @unchecked Sendable {
     // Inputs (main thread → render thread).
     private let lock = NSLock()
     private var options = Options()
+    private var secondaryHidden = false
     private var constellation: Constellation?
     private var observer: Observer?
     private var boresight: SIMD3<Float>?
@@ -67,10 +68,10 @@ final class SatelliteBeams: @unchecked Sendable {
     private var next: [Int: Sample] = [:]
     private var prevTime: TimeInterval = -.infinity
     private var lastFrameTime: TimeInterval?
-    private struct Beam { let node: SCNNode; var level: Float }
+    private struct Beam { let node: SCNNode; var level: Float; var earthLevel: Float }
     private var beams: [Int: Beam] = [:]
     private var pool: [SCNNode] = []
-    /// The beams drawn in the last frame (render thread only), for the Earth view to draw the same.
+    /// The beams in the last frame at their Earth view strengths (render thread only), for `EarthView` to draw.
     private(set) var frameBeams: [(dir: SIMD3<Float>, range: Float, opacity: Float, boost: Float)] = []
     /// Satellites in view after the last frame (for the snapshot tool's report).
     private(set) var lastVisible: [(satnum: Int, elevationDeg: Float, rangeKm: Float, closest: Bool)] = []
@@ -127,13 +128,19 @@ final class SatelliteBeams: @unchecked Sendable {
         options = o
     }
 
+    /// Fades the secondary beams out (or back in), whatever the settings say: for the view facing the antenna.
+    func setSecondaryHidden(_ hidden: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        secondaryHidden = hidden
+    }
+
     /// The constellation and observer currently in use (for the Earth view).
     var inputs: (Constellation?, Observer?) {
         lock.lock(); defer { lock.unlock() }
         return (constellation, observer)
     }
 
-    /// True when there is something to draw (and so the view should keep rendering to animate it).
+    /// True when there is something to draw in the dish view (and so the view should keep rendering to animate it).
     var isActive: Bool {
         lock.lock(); defer { lock.unlock() }
         return options.drawsAny && constellation != nil && observer != nil && boresight != nil
@@ -144,9 +151,9 @@ final class SatelliteBeams: @unchecked Sendable {
     func renderFrame(cameraPosition cam: SIMD3<Float>, date: Date = Date()) {
         lock.lock()
         let (constellation, observer, boresight, version) = (self.constellation, self.observer, self.boresight, inputsVersion)
-        let options = self.options
+        let (options, secondaryHidden) = (self.options, self.secondaryHidden)
         lock.unlock()
-        guard options.drawsAny, let constellation, let observer, let boresight else { hideAll(); return }
+        guard let constellation, let observer, let boresight else { hideAll(); return }
 
         let now = date.timeIntervalSinceReferenceDate
         if version != seenVersion {
@@ -187,33 +194,36 @@ final class SatelliteBeams: @unchecked Sendable {
                        ?? visible.min { $0.range < $1.range })?.id
 
         let origin = SkyScene.terminalCenter + boresight * (SkyScene.terminalThickness / 2)
-        // A settings change applies at once; only handovers between satellites ease.
+        // A settings change applies at once; handovers between satellites and `secondaryHidden` ease.
         let snap = options != seenOptions
         seenOptions = options
         var shown = Set<Int>()
         frameBeams.removeAll(keepingCapacity: true)
         for v in visible {
             let target: Float = if options.primary && v.id == closest { 1 }
-                else if options.secondary { Self.dimLevel * Self.boresightFalloff(v.dir, boresight) }
+                else if options.secondary && !secondaryHidden { Self.dimLevel * Self.boresightFalloff(v.dir, boresight) }
                 else { 0 }
+            let earthTarget: Float = options.primary && v.id == closest ? 1 : Self.dimLevel * Self.boresightFalloff(v.dir, boresight)
             var beam: Beam
             if let b = beams[v.id] {
                 beam = b
-                beam.level += (target - beam.level) * (snap ? 1 : 1 - exp(-dt / Self.levelEaseSeconds))
+                let k = snap ? 1 : 1 - exp(-dt / Self.levelEaseSeconds)
+                beam.level += (target - beam.level) * k
+                beam.earthLevel += (earthTarget - beam.earthLevel) * k
             } else {
                 guard let node = pool.popLast() else { continue }
-                beam = Beam(node: node, level: target)
+                beam = Beam(node: node, level: target, earthLevel: earthTarget)
             }
             beams[v.id] = beam
             shown.insert(v.id)
             place(beam.node, origin: origin, dir: v.dir, camera: cam)
             beam.node.opacity = CGFloat(beam.level * v.weight)
             // Bloom fades in with the level: none at the dim level, full on the closest beam.
-            let boost = Self.bloomBoost * max(0, (beam.level - Self.dimLevel) / (1 - Self.dimLevel))
+            let boost = Self.boost(beam.level)
             if let m = beam.node.geometry?.firstMaterial, abs(m.emission.intensity - CGFloat(boost)) > 0.01 {
                 m.emission.intensity = CGFloat(boost)
             }
-            frameBeams.append((v.dir, v.range, beam.level * v.weight, boost))
+            frameBeams.append((v.dir, v.range, beam.earthLevel * v.weight, Self.boost(beam.earthLevel)))
             if beam.node.isHidden { beam.node.isHidden = false }
         }
         for (id, b) in beams where !shown.contains(id) {
@@ -225,6 +235,8 @@ final class SatelliteBeams: @unchecked Sendable {
             (constellation.satnums[v.id], asin(max(-1, min(1, v.dir.y))) * 180 / .pi, v.range, v.id == closest)
         }.sorted { $0.rangeKm < $1.rangeKm }
     }
+
+    private static func boost(_ level: Float) -> Float { bloomBoost * max(0, (level - dimLevel) / (1 - dimLevel)) }
 
     private func hideAll() {
         for (_, b) in beams { b.node.isHidden = true; pool.append(b.node) }

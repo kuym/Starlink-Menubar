@@ -26,7 +26,7 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
     `SMAppService`, so it shows in System Settings › General › Login Items; it only works from the app
     bundle), checkboxes for what the 3D view shows (**Highlight the primary beam**, **Show secondary beams**
     and **Show obstructions**, all on by default; without the highlight the closest satellite's beam looks like a
-    secondary one, and with both beam options off there are no beams), **Open Starlink Web UI** (http://192.168.100.1) and **Quit**.
+    secondary one, and with both beam options off the dish view has no beams), **Open Starlink Web UI** (http://192.168.100.1) and **Quit**.
   * Bottom: a latency graph over the last few minutes. Orange bands mark packet loss above 1% and red bands
     above 10%. The line breaks where the link was down.
   * Under the graph: current latency, max and median (`23ms  MAX 80  AVG 42`, `-ms` while down), and on the
@@ -40,7 +40,7 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
   lit by a point light beneath it. A long tick on the compass rose marks the dish's azimuth, labelled
   `az° ∡el°`. The obstruction map is projected as dots onto a hemisphere (white = clear,
   red = obstructed, grey = no data). A floating outline marks the ideal orientation. It glows white when the
-  dish is within 5° of optimal on both azimuth and elevation, and red otherwise. Dots more than 67.5° off the
+  dish is within 5° of optimal on both azimuth and elevation, orange when only one of them is, and red otherwise. Dots more than 67.5° off the
   boresight are hidden (below 22.5° elevation above the antenna face, outside its field of view). Drag to orbit (around a point 0.19 above the ground; with a
   fixed shift-lens offset this keeps the dome centred above the latency graph both from overhead and at the
   30° orbit),
@@ -51,18 +51,34 @@ public satellite orbit data from CelesTrak. It needs no account and has no third
   counter-clockwise of the antenna's sagittal plane, so the clockwise orbit sweeps through face-on during its
   first seconds. After a shorter close, the camera carries on from the same angle and angular velocity. Its
   motion is frozen while hidden, not simulated.
+- **Clicks in the dish view** (`SkyClicks.swift`), in this order of precedence:
+  * *The antenna*: the camera moves (0.5 s, eased) to look straight on to its face, and the obstruction map and
+    secondary beams fade out. If the camera is more than 60° of azimuth from the boresight, it goes to a side-on view
+    instead, level with the antenna, on the side it was already on and three times closer. (From the overhead view it
+    always goes face-on.) A label under the antenna says how to correct the larger of the azimuth and elevation errors:
+    `Align: 7.2° CW` (or `CCW`, seen from above, `up`, `down`). Click the antenna again to bring them back and return to the orbit.
+  * *A cardinal letter* (N, E, S, W) or the *azimuth/elevation call-out* (`az° ∡el°` and its tick): the camera moves to look straight down, north up. Click any of them again to
+    return to the orbit. Clicking the antenna from here, or one of these from the antenna view, goes straight across.
+  * *The obstruction map*: fades it out; click where it was to bring it back. (Not in the antenna view, which hides it.)
+
+  Both locked views hold until then, or until a drag starts, after which the orbit resumes once the camera is still
+  as usual. Leaving the side-on view
+  zooms back out straight away (0.8 s), however it is left. Scrolling zooms them without leaving. Zooming to the Earth view also leaves them.
 - **Satellite beams.** A beam runs from the centre of the dish's face toward every Starlink satellite in its
   field of view, on past the dome and off the edge of the view: within the same 67.5° cone around the boresight as the dots, and at least 25° above the
   horizon (Starlink's minimum elevation). The closest satellite's beam is white at full strength and blooms;
   the others fade from 33% opacity on the boresight to 0% at the edge of the 67.5° cone. Satellites glide smoothly across the sky and fade in and out at the edges of
   the field of view. The dish talks to one satellite at a time and doesn't say which, so these are the
   candidates it could use, not its actual link.
-- **Earth view** (`EarthView.swift`). Double-click to zoom out: the dish scene shrinks into its spot on a globe
+- **Earth view** (`EarthView.swift`). Dragging moves the globe's surface with the pointer at any zoom. Pinch to
+  zoom, down to just above the satellites. (macOS doesn't send pinches to a menu bar popup
+  otherwise, so the app is explicitly made active while the popup shows the 3D view, and focus goes back when it closes.) Double-click to zoom out: the dish scene shrinks into its spot on a globe
   while the globe shrinks into view, and double-click again to zoom back in. Each zoom is a single eased
   (smootherstep) 1 s move, and a double-click mid-zoom turns it round. The globe is dark, with low-poly
   dark grey continents (Natural Earth 1:110m land, simplified to under 900 vertices) and a faint 15°
   graticule. Around it every Starlink satellite is a small white dot, and the dish's beams run from its
-  location to the satellites in its field of view, at the same strengths as in the dish view. Behind it
+  location to the satellites in its field of view, at the same strengths as in the dish view (always including the
+  secondary beams, even when they are turned off in Settings). Behind it
   are the 500 brightest stars (Yale Bright Star Catalogue, magnitude 4 and brighter). Sirius is drawn at 80%
   of a satellite's grey, and the rest through a gamma (grey ∝ flux^γ, γ ≈ 0.06 from the catalogue) that
   puts the brighter half of them in the top quarter of the range; the brighter stars are also bigger, up to

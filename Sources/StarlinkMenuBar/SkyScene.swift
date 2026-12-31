@@ -57,6 +57,9 @@ final class SkyScene {
     private let azimuthTick = SCNNode()
     private let azimuthLabel = SCNNode()
     private var azimuthLabelText = ""
+    /// What to do to align the dish, under the antenna; shown only in the antenna view.
+    private let alignLabel = SCNNode()
+    private var alignLabelText = ""
     static let compassRadius: Float = 1.0
     static let shortTickLength: Float = 0.04
     static let azimuthTickLength: Float = shortTickLength * 4
@@ -81,11 +84,31 @@ final class SkyScene {
     /// Hidden for longer than this → the next open starts over from the initial view.
     static let resetAfterHiddenSeconds: TimeInterval = 30
     private var hasStatus = false
-    private var lastAligned: Bool?
+    /// How far off the ideal orientation the dish is, for the outline's colour.
+    enum Aiming { case aligned, partly, off }
+    private var lastAiming: Aiming?
     /// Set while far off alignment: the compass azimuth of the ideal orientation's face normal, where the
     /// camera should park. nil = normal mode (auto-orbit).
     private(set) var alignmentFocusAzimuthDeg: Float?
-    private var domeOpacity: CGFloat { alignmentFocusAzimuthDeg == nil ? 1 : Self.alignmentModeDotOpacity }
+    private var domeOpacity: CGFloat {
+        if obstructionsDismissed || viewLock == .antenna { return 0 }
+        return alignmentFocusAzimuthDeg == nil ? 1 : Self.alignmentModeDotOpacity
+    }
+
+    /// A fixed view the camera holds instead of orbiting, entered by clicking the antenna, or a cardinal letter or the azimuth call-out.
+    enum ViewLock {
+        /// Straight on to the antenna's face, or side-on and closer if it was clicked from the side, without the obstruction map or secondary beams.
+        case antenna
+        /// Straight down, north up.
+        case overhead
+
+        var glideSeconds: Float { self == .antenna ? 0.5 : 0.8 }
+    }
+    private(set) var viewLock: ViewLock?
+    /// The obstruction map has been clicked away (until it's clicked again).
+    private(set) var obstructionsDismissed = false
+    static let clickFadeSeconds: TimeInterval = 0.5
+    private var dishAxes: simd_float3x3?
 
     init() {
         earth = EarthView(beams: beams)
@@ -110,6 +133,13 @@ final class SkyScene {
         return abs(dAz) <= alignedToleranceDeg && abs(dEl) <= alignedToleranceDeg
     }
 
+    /// Aligned (white) as above; otherwise partly (orange) if either axis is within the tolerance, else off (red).
+    static func aiming(_ a: DishStatus.Alignment) -> Aiming {
+        if isAligned(a) == true { return .aligned }
+        guard let dAz = a.azimuthCorrectionDeg, let dEl = a.elevationCorrectionDeg else { return .off }
+        return min(abs(dAz), abs(dEl)) < alignedToleranceDeg ? .partly : .off
+    }
+
     /// True when more than `alignmentModeDeg` off on azimuth or elevation (`wasOn` applies the hysteresis).
     static func needsAlignmentMode(_ a: DishStatus.Alignment, wasOn: Bool = false) -> Bool {
         guard let dAz = a.azimuthCorrectionDeg, let dEl = a.elevationCorrectionDeg else { return false }
@@ -121,7 +151,169 @@ final class SkyScene {
 
     /// Shows or hides the obstruction map's dots. The dome is kept up to date while hidden.
     func setShowsObstructions(_ on: Bool) {
-        if dome.isHidden == on { dome.isHidden = !on }
+        guard dome.isHidden == on else { return }
+        dome.isHidden = !on
+        if obstructionsDismissed { toggleObstructions() }     // turning the setting on always shows them
+    }
+
+    /// Locks the view (nil: unlocks it). `aim` is where its camera will be, for placing the alignment label.
+    func setViewLock(_ l: ViewLock?, aim: Aim? = nil, cameraDistance: Float = SkyScene.cameraDistance) {
+        if l == .antenna, let aim { placeAlignLabel(aim, distance: aim.distance ?? cameraDistance) }
+        antennaSide = l == .antenna ? aim?.side : nil
+        guard l != viewLock else { return }
+        viewLock = l
+        beams.setSecondaryHidden(l == .antenna)
+        fadeDome()
+        Self.fade { alignLabel.opacity = l == .antenna ? 1 : 0 }
+    }
+
+    func toggleObstructions() {
+        obstructionsDismissed.toggle()
+        fadeDome()
+    }
+
+    private func fadeDome() { Self.fade { dome.opacity = domeOpacity } }
+
+    private static func fade(_ change: () -> Void) {
+        SCNTransaction.begin()
+        SCNTransaction.animationDuration = clickFadeSeconds
+        SCNTransaction.animationTimingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        change()
+        SCNTransaction.commit()
+    }
+
+    /// Where the camera goes for a locked view.
+    struct Aim {
+        /// Azimuth and elevation (degrees) about the point the camera is aimed at.
+        var azDeg: Float, elDeg: Float
+        /// Distance from that point; nil = the orbit's.
+        var distance: Float?
+        /// Height of that point above `orbitCenter`.
+        var lift: Float = 0
+        /// In the side-on antenna view, which side of the boresight the camera is on: +1 clockwise of it (seen
+        /// from above), −1 counter-clockwise.
+        var side: Float?
+    }
+
+    /// Clicking the antenna from more than this far round (azimuth) from its boresight views it from the side.
+    static let sideOnBeyondDeg: Float = 60
+    /// The side-on view is this much closer, so the antenna looks this much bigger.
+    static let sideOnMagnification: Float = 3
+    /// The side the antenna is being viewed from, in the side-on view.
+    private(set) var antennaSide: Float?
+
+    /// Which side to view the antenna from when it's clicked with the camera at this azimuth; nil = face on.
+    func antennaSide(fromAzimuthDeg az: Float) -> Float? {
+        // From straight overhead the camera isn't on any side.
+        guard viewLock != .overhead, let boresight = dishAxes.flatMap(Self.boresightAzimuthDeg) else { return nil }
+        let off = remainder(az - boresight, 360)
+        return abs(off) > Self.sideOnBeyondDeg ? (off > 0 ? 1 : -1) : nil
+    }
+
+    /// The camera for a locked view. `distance` is the orbit's; `side` is for the antenna (nil = face on).
+    func aim(for l: ViewLock, distance: Float, side: Float? = nil) -> Aim? {
+        switch l {
+        case .overhead:
+            return Aim(azDeg: 180, elDeg: AutoOrbit.overheadElevationDeg)     // from a hair south of straight up: north is up
+        case .antenna:
+            guard let axes = dishAxes else { return nil }
+            if let side, let boresight = Self.boresightAzimuthDeg(axes) {
+                // Level with the antenna and square to its boresight, so its face is edge-on and its tilt true.
+                return Aim(azDeg: boresight + 90 * side, elDeg: 0, distance: distance / Self.sideOnMagnification,
+                           lift: Self.terminalCenter.y - Self.orbitCenter.y, side: side)
+            }
+            // On the line out of the middle of the face, where it meets the camera's sphere about the pivot.
+            let b = axes.columns.2, o = Self.terminalCenter - Self.orbitCenter
+            let ob = simd_dot(o, b)
+            let p = o + b * (-ob + max(0, ob * ob - simd_length_squared(o) + distance * distance).squareRoot())
+            let el = atan2(p.y, simd_length(SIMD2(p.x, p.z))) * 180 / .pi
+            // Facing straight up there's no azimuth: put the top of the face at the top.
+            let az = Self.boresightAzimuthDeg(axes) ?? atan2(-axes.columns.1.x, axes.columns.1.z) * 180 / .pi
+            return Aim(azDeg: az, elDeg: min(AutoOrbit.overheadElevationDeg, max(AutoOrbit.minElevationDeg(earthView: false), el)))
+        }
+    }
+
+    // MARK: Alignment label
+
+    /// "Align: 7.2° CW": the larger of the two errors, and which way to move the dish to reduce it.
+    static func alignText(_ a: DishStatus.Alignment) -> String? {
+        guard let dAz = a.azimuthCorrectionDeg, let dEl = a.elevationCorrectionDeg else { return nil }
+        return abs(dAz) > abs(dEl) ? String(format: "Align: %.1f° %@", abs(dAz), dAz > 0 ? "CW" : "CCW")
+                                   : String(format: "Align: %.1f° %@", abs(dEl), dEl > 0 ? "up" : "down")
+    }
+
+    private func updateAlignLabel(_ a: DishStatus.Alignment) {
+        let text = Self.alignText(a) ?? ""
+        guard text != alignLabelText else { return }
+        alignLabelText = text
+        Self.setText(alignLabel, text, weight: .medium, overlay: true)
+    }
+
+    /// Puts the label just under the antenna and its outline as seen from `aim`, the same size on screen
+    /// whatever the distance.
+    private func placeAlignLabel(_ aim: Aim, distance: Float) {
+        let up = Self.direction(azDeg: aim.azDeg, elDeg: aim.elDeg + 90)
+        var below: Float = 0
+        for (node, scale) in [(terminal, Float(1)), (outline, Self.outlineScale)] where !node.isHidden {
+            let w = Self.terminalWidth / 2 * scale, l = Self.terminalLength / 2 * scale
+            for (x, z) in [(w, l), (w, -l), (-w, l), (-w, -l)] {
+                below = max(below, -simd_dot(node.simdOrientation.act(SIMD3(x, 0, z)), up))
+            }
+        }
+        let size = distance / Self.cameraDistance
+        SCNTransaction.begin()
+        SCNTransaction.disableActions = true
+        alignLabel.simdPosition = Self.terminalCenter - up * (below + 0.12 * size)
+        alignLabel.simdScale = SIMD3(repeating: 0.0095 * size)
+        SCNTransaction.commit()
+    }
+
+    /// Gives a billboarded label its text, centred on the node.
+    private static func setText(_ node: SCNNode, _ string: String, weight: NSFont.Weight, overlay: Bool = false) {
+        let t = SCNText(string: string, extrusionDepth: 0)
+        t.font = NSFont.systemFont(ofSize: 10, weight: weight)
+        t.flatness = 0.05
+        let m = SCNMaterial()
+        m.lightingModel = .constant
+        m.diffuse.contents = NSColor(white: 0.95, alpha: 1)
+        m.isDoubleSided = true
+        if overlay { m.readsFromDepthBuffer = false; m.writesToDepthBuffer = false }
+        t.materials = [m]
+        node.geometry = t
+        let (lo, hi) = t.boundingBox
+        node.pivot = SCNMatrix4MakeTranslation((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, 0)
+    }
+
+    // For `clickTarget`.
+    static func cardinalPosition(azDeg: Float) -> SIMD3<Float> {
+        direction(azDeg: azDeg, elDeg: 0) * compassRadius + SIMD3(0, groundY + 0.06, 0)
+    }
+
+    var antennaCorners: [SIMD3<Float>]? {
+        guard !terminal.isHidden else { return nil }
+        let h = SIMD3(Self.terminalWidth, Self.terminalThickness, Self.terminalLength) / 2
+        let q = terminal.simdOrientation
+        return (0..<8).map { i in
+            Self.terminalCenter + q.act(h * SIMD3(i & 1 == 0 ? -1 : 1, i & 2 == 0 ? -1 : 1, i & 4 == 0 ? -1 : 1))
+        }
+    }
+
+    /// The azimuth tick's ends and the corners of its label, which is turned to face the camera.
+    func azimuthCallout(facing camera: SCNNode) -> [SIMD3<Float>]? {
+        guard !azimuthTick.isHidden, let text = azimuthLabel.geometry else { return nil }
+        let (lo, hi) = text.boundingBox
+        let right = camera.simdWorldRight * Float(hi.x - lo.x) / 2 * azimuthLabel.simdScale.x
+        let up = camera.simdWorldUp * Float(hi.y - lo.y) / 2 * azimuthLabel.simdScale.y
+        let c = azimuthLabel.simdPosition
+        let out = azimuthTick.simdOrientation.act(SIMD3(0, 0, -1))
+        let r0 = Self.compassRadius - Self.shortTickLength / 2, ground = SIMD3<Float>(0, Self.groundY, 0)
+        return [c - right - up, c + right - up, c + right + up, c - right + up,
+                ground + out * r0, ground + out * (r0 + Self.azimuthTickLength)]
+    }
+
+    /// The antenna's boresight while the obstruction map can be clicked (whether or not it's clicked away).
+    var clickableDomeBoresight: SIMD3<Float>? {
+        dome.isHidden || dome.geometry == nil || viewLock == .antenna ? nil : dishAxes?.columns.2
     }
 
     func update(status: DishStatus?, map: ObstructionMap?, animated: Bool = true) {
@@ -135,6 +327,7 @@ final class SkyScene {
 
         guard let status else {
             alignmentFocusAzimuthDeg = nil
+            dishAxes = nil
             beams.setBoresight(nil)
             if !terminal.isHidden { terminal.isHidden = true }
             if !azimuthTick.isHidden { azimuthTick.isHidden = true; azimuthLabel.isHidden = true }
@@ -146,6 +339,7 @@ final class SkyScene {
         let a = status.alignment
         let axes = Self.dishAxes(status)
         let ideal = Self.idealAxes(axes, alignment: a)
+        dishAxes = axes
         beams.setBoresight(axes.columns.2)
         let wasFocused = alignmentFocusAzimuthDeg != nil
         alignmentFocusAzimuthDeg = Self.needsAlignmentMode(a, wasOn: wasFocused)
@@ -172,15 +366,20 @@ final class SkyScene {
         if terminal.isHidden { terminal.isHidden = false }
         Self.setOrientation(terminal, Self.orientation(axes))
         updateAzimuthTick(a)
+        updateAlignLabel(a)
 
         if let ideal {
             if outline.isHidden { outline.isHidden = false }
             Self.setOrientation(outline, Self.orientation(ideal))
-            let aligned = Self.isAligned(a) ?? false
-            if aligned != lastAligned {
-                lastAligned = aligned
-                outlineMaterial.emission.contents = aligned ? NSColor.white : NSColor(red: 1, green: 0.12, blue: 0.08, alpha: 1)
-                outlineMaterial.emission.intensity = aligned ? 2.2 : 3.4   // red has less luminance; push it harder to glow
+            let aiming = Self.aiming(a)
+            if aiming != lastAiming {
+                lastAiming = aiming
+                // The colours have less luminance than white; push them harder to glow.
+                (outlineMaterial.emission.contents, outlineMaterial.emission.intensity) = switch aiming {
+                case .aligned: (NSColor.white, 2.2)
+                case .partly: (NSColor(red: 1, green: 0.32, blue: 0.02, alpha: 1), 2.8)
+                case .off: (NSColor(red: 1, green: 0.12, blue: 0.08, alpha: 1), 3.4)
+                }
             }
         } else if !outline.isHidden {
             outline.isHidden = true
@@ -255,7 +454,7 @@ final class SkyScene {
 
     // MARK: - Geometry helpers
 
-    static func direction(azDeg: Float, elDeg: Float) -> SIMD3<Float> {
+    nonisolated static func direction(azDeg: Float, elDeg: Float) -> SIMD3<Float> {
         let a = azDeg * .pi / 180, e = elDeg * .pi / 180
         return SIMD3(cos(e) * sin(a), sin(e), -cos(e) * cos(a))
     }
@@ -492,7 +691,7 @@ final class SkyScene {
             let (lo, hi) = text.boundingBox
             node.pivot = SCNMatrix4MakeTranslation((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, 0)
             node.scale = SCNVector3(0.014, 0.014, 0.014)
-            node.simdPosition = Self.direction(azDeg: az, elDeg: 0) * radius + SIMD3(0, Self.groundY + 0.06, 0)
+            node.simdPosition = Self.cardinalPosition(azDeg: az)
             node.constraints = [SCNBillboardConstraint()]
             dishRoot.addChildNode(node)
         }
@@ -532,6 +731,11 @@ final class SkyScene {
         azimuthLabel.constraints = [SCNBillboardConstraint()]
         azimuthLabel.isHidden = true
         dishRoot.addChildNode(azimuthLabel)
+
+        alignLabel.constraints = [SCNBillboardConstraint()]
+        alignLabel.opacity = 0
+        alignLabel.renderingOrder = 30                   // over everything
+        dishRoot.addChildNode(alignLabel)
     }
 
     private func updateAzimuthTick(_ a: DishStatus.Alignment) {
@@ -547,17 +751,7 @@ final class SkyScene {
         let text = "\(Int(az.rounded()) % 360)° ∡\(Int(a.elevationDeg.rounded()))°"
         guard text != azimuthLabelText else { return }
         azimuthLabelText = text
-        let t = SCNText(string: text, extrusionDepth: 0)
-        t.font = NSFont.systemFont(ofSize: 10, weight: .medium)
-        t.flatness = 0.05
-        let m = SCNMaterial()
-        m.lightingModel = .constant
-        m.diffuse.contents = NSColor(white: 0.95, alpha: 1)
-        m.isDoubleSided = true
-        t.materials = [m]
-        azimuthLabel.geometry = t
-        let (lo, hi) = t.boundingBox
-        azimuthLabel.pivot = SCNMatrix4MakeTranslation((lo.x + hi.x) / 2, (lo.y + hi.y) / 2, 0)
+        Self.setText(azimuthLabel, text, weight: .medium)
     }
 
     private func buildOutline() {
@@ -642,7 +836,8 @@ final class SkyScene {
 
 // MARK: - SwiftUI wrapper
 
-/// Interactive view of `SkyScene`: drag to orbit, scroll/pinch to zoom.
+/// Interactive view of `SkyScene`: drag to orbit, scroll/pinch to zoom, click the antenna, a cardinal letter, the azimuth
+/// call-out or the obstruction map (see `OrbitingSCNView.click`).
 struct SkySceneView: NSViewRepresentable {
     let sky: SkyScene
     let status: DishStatus?
@@ -657,6 +852,7 @@ struct SkySceneView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> OrbitingSCNView {
         let v = OrbitingSCNView(frame: .zero, target: sky.cameraTarget, orbit: sky.autoOrbit, earth: sky.earth)
+        v.sky = sky
         sky.toggleZoom = { [weak v] in v?.toggleZoom() }       // for the HUD's satellite and signal meter
         v.scene = sky.scene
         v.pointOfView = sky.cameraNode
@@ -668,22 +864,28 @@ struct SkySceneView: NSViewRepresentable {
         v.allowsCameraControl = true
         let c = v.defaultCameraController
         c.interactionMode = .orbitTurntable
-        c.target = SCNVector3(sky.cameraTarget)
+        c.target = SCNVector3(sky.autoOrbit.pivot)
         // SceneKit's built-in inertia stops abruptly at a fixed (fairly high) speed; AutoOrbit coasts instead.
         c.inertiaEnabled = false
-        c.maximumVerticalAngle = AutoOrbit.maxElevationDeg
+        c.maximumVerticalAngle = AutoOrbit.overheadElevationDeg     // so a drag out of the overhead view doesn't jump
         v.cameraControlConfiguration.allowsTranslation = false
         v.cameraControlConfiguration.rotationSensitivity = 0.8
         // At launch, or after being hidden a while, start over from the initial view; after a brief close,
         // carry on exactly where the camera was (the motion is frozen while hidden, not simulated).
         v.onRefresh = onRefresh
         let fresh = sky.hiddenAt.map { Date().timeIntervalSince($0) > SkyScene.resetAfterHiddenSeconds } ?? true
-        if fresh { sky.resetCameraAim(); sky.earth.set(0) }   // the initial view is the dish view
+        if fresh {                                            // the initial view is the dish view
+            sky.resetCameraAim()
+            sky.earth.set(0)
+            sky.autoOrbit.recenter()
+            sky.setViewLock(nil)
+            if sky.obstructionsDismissed { sky.toggleObstructions() }
+        }
         v.updateElevationLimit()
         sky.update(status: status, map: map)
         applyDisplay(v)
         v.focusAzimuthDeg = sky.alignmentFocusAzimuthDeg
-        if fresh { v.restartAutoOrbit() } else { v.resumeAutoOrbit() }
+        if fresh { v.restartAutoOrbit() } else { v.resumeAutoOrbit(); v.followAntenna() }
         return v
     }
 
@@ -692,6 +894,7 @@ struct SkySceneView: NSViewRepresentable {
         sky.update(status: status, map: map)
         applyDisplay(v)
         v.focusAzimuthDeg = sky.alignmentFocusAzimuthDeg
+        v.followAntenna()
     }
 
     private func applyDisplay(_ v: OrbitingSCNView) {
@@ -732,6 +935,7 @@ final class OrbitingSCNView: SCNView {
             case let (new?, old?) where abs(remainder(new - old, 360)) < 0.5: return
             default: appliedFocusAzimuthDeg = focusAzimuthDeg
             }
+            if sky?.viewLock != nil { return }                // picked up when the locked view is left
             switch orbit.currentMode {
             case .orbit, .focus: startAutoOrbit()
             case .idle where stillTimer == nil && !dragging && window != nil: startAutoOrbit()  // parked
@@ -740,6 +944,7 @@ final class OrbitingSCNView: SCNView {
         }
     }
     private let orbit: AutoOrbit
+    weak var sky: SkyScene?
     private var appliedFocusAzimuthDeg: Float?
     private let earth: EarthView
     /// Satellite beams are showing (they animate).
@@ -750,8 +955,9 @@ final class OrbitingSCNView: SCNView {
             if !beamsActive { needsDisplay = true }   // one more frame, to clear them if the camera is parked
         }
     }
-    /// Keep drawing even while the camera is still: beams animating, or the Earth view (zooming or shown).
-    var keepsRendering: Bool { beamsActive || earth.isAnimatingOrOut }
+    /// Keep drawing even while the camera is still: beams animating, the Earth view (zooming or
+    /// shown), the camera backing out of the side-on antenna view, or a drag the render loop applies.
+    var keepsRendering: Bool { beamsActive || earth.isAnimatingOrOut || orbit.isReturning || (dragging && ownsDrag) }
     private var zoomTimer: Timer?
 
     private func refreshRendering() {
@@ -763,11 +969,15 @@ final class OrbitingSCNView: SCNView {
     /// Dragging can go below the horizon, to the south pole, only in the Earth view (the dish view stays above
     /// ground). Kept open while zooming in, which brings the camera back up itself.
     func updateElevationLimit() {
-        defaultCameraController.minimumVerticalAngle = AutoOrbit.minElevationDeg(earthView: earth.isAnimatingOrOut)
+        // The side-on antenna view is level with the antenna, and a drag can start from there.
+        let lowest = AutoOrbit.minElevationDeg(earthView: earth.isAnimatingOrOut)
+        let current = (cameraAngles()?.el ?? .pi / 2) * 180 / .pi
+        defaultCameraController.minimumVerticalAngle = min(lowest, max(0, current))
     }
 
     /// Double-click: zoom out to the Earth view, or back in.
     func toggleZoom() {
+        if sky?.viewLock != nil { unlockView() }
         earth.toggle()
         updateElevationLimit()
         rendersContinuously = true
@@ -779,13 +989,105 @@ final class OrbitingSCNView: SCNView {
         RunLoop.main.add(t, forMode: .common)
         zoomTimer = t
     }
+
+    // MARK: Clicks
+
+    /// A click in the dish view. The antenna, or a cardinal letter or the azimuth call-out, locks the camera onto its view, or, clicked
+    /// from that view, goes back to orbiting. The obstruction map is hidden or shown, whatever the camera is doing.
+    private func click(at point: CGPoint) {
+        guard let sky, let cam = pointOfView, !earth.isAnimatingOrOut else { return }
+        let p = isFlipped ? CGPoint(x: point.x, y: bounds.height - point.y) : point
+        switch sky.clickTarget(at: p, viewport: bounds.size, camera: cam) {
+        case .antenna: sky.viewLock == .antenna ? unlockView() : lockView(.antenna, side: cameraAngles().flatMap { sky.antennaSide(fromAzimuthDeg: $0.az * 180 / .pi) })
+        case .cardinal: sky.viewLock == .overhead ? unlockView() : lockView(.overhead)
+        case .obstructions:
+            sky.toggleObstructions()
+            clickToggledObstructions = true
+        case nil: break
+        }
+    }
+
+    /// The orbit's camera distance: where the camera is, unless it's in (or on its way back from) a closer view.
+    private var restingDistance: Float {
+        orbit.restingDistance ?? pointOfView.map { simd_distance($0.simdPosition, orbit.pivot) } ?? SkyScene.cameraDistance
+    }
+
+    private func lockView(_ l: SkyScene.ViewLock, side: Float? = nil) {
+        let distance = restingDistance
+        guard let sky, let aim = sky.aim(for: l, distance: distance, side: side) else { return }
+        cancelStillWait()
+        sky.setViewLock(l, aim: aim, cameraDistance: distance)
+        lockAim = aim
+        orbit.setMode(.glide(aim, seconds: l.glideSeconds))
+        rendersContinuously = true
+    }
+
+    /// Leaves a locked view for the orbit, as when the camera has been still after a drag.
+    private func unlockView() {
+        sky?.setViewLock(nil)
+        orbit.returnHome()
+        startAutoOrbit()
+    }
+
+    /// Keeps facing the antenna if it turns while the view is locked to it.
+    func followAntenna() {
+        guard let sky, sky.viewLock == .antenna,
+              let aim = sky.aim(for: .antenna, distance: restingDistance, side: sky.antennaSide) else { return }
+        if let old = lockAim, abs(old.elDeg - aim.elDeg) < 0.5,
+           abs(remainder(old.azDeg - aim.azDeg, 360)) * cos(aim.elDeg * .pi / 180) < 0.5 { return }
+        lockView(.antenna, side: sky.antennaSide)
+    }
+
+    /// Drags the camera in place of SceneKit. In the Earth view, the surface in the middle of the view keeps up with
+    /// the pointer, however far it's zoomed in. In the dish view it turns at SceneKit's own rate: used while the
+    /// camera is backing out of a close view, as SceneKit would hold it at the distance the drag began at.
+    private func dragCamera(to location: NSPoint) {
+        guard let cam = pointOfView, let lens = cam.camera, let a = cameraAngles(), bounds.width > 0 else { return }
+        let dx = Float(location.x - lastDragLocation.x), dy = Float(location.y - lastDragLocation.y)
+        lastDragLocation = location
+        guard earth.isZoomedOut else {
+            orbit.turn(az: dx * Self.dragRadiansPerPoint, el: -dy * Self.dragRadiansPerPoint)
+            return
+        }
+        let distance = simd_distance(cam.simdPosition, orbit.pivot)
+        // Points per unit of tangent (the field of view is horizontal), then radians of turn per point: the surface
+        // nearest the camera is `distance - radius` away and moves `radius` per radian.
+        let focal = Float(bounds.width) / 2 / tan(Float(lens.fieldOfView) * .pi / 360)
+        let perPoint = max(distance - EarthView.radius, 0.05) / (EarthView.radius * focal)
+        // Away from the equator the surface moves less per degree of longitude; limited, so it can't spin wildly
+        // near the poles.
+        orbit.turn(az: dx * perPoint / max(cos(a.el), 0.2), el: -dy * perPoint)
+    }
+
+    /// SceneKit's own drag rate at this view's sensitivity (measured).
+    private static let dragRadiansPerPoint: Float = 0.6625 * .pi / 180
+    /// The current drag is ours to apply, not SceneKit's (see `dragCamera`).
+    private var ownsDrag = false
+
+    /// Whether the press landed on the scene and not on one of the HUD's buttons over it.
+    private func isTopmost(at locationInWindow: NSPoint) -> Bool {
+        guard let content = window?.contentView else { return false }
+        let hit = content.hitTest(content.superview?.convert(locationInWindow, from: nil) ?? locationInWindow)
+        return hit?.isDescendant(of: self) ?? false
+    }
+
+    private var lockAim: SkyScene.Aim?
+    private var pressLocation: NSPoint?
+    private var lastDragLocation = NSPoint.zero
+    /// The last click hid or showed the obstruction map: undone if it turns out to start a double-click.
+    private var clickToggledObstructions = false
+    /// A press that moves less than this (points) is a click, not a drag.
+    static let dragThreshold: CGFloat = 3
+
     var onRefresh: () -> Void = {}
     private let target: SIMD3<Float>
     private var eventMonitor: Any?
     private var dragging = false
-    /// The press has become a drag (or caught a coasting camera): plain clicks leave the motion alone, so
-    /// a double-click zooms without pausing the orbit.
+    /// The press has become a drag: plain clicks leave the motion alone, so a double-click zooms without
+    /// pausing the orbit.
     private var dragMoved = false
+    /// The press stopped a coasting camera.
+    private var caughtCoast = false
     private var dragSamples: [(time: TimeInterval, az: Float, el: Float)] = []
 
     // Stillness detection after a gesture.
@@ -854,8 +1156,11 @@ final class OrbitingSCNView: SCNView {
         case .coast:
             rendersContinuously = true       // finish the coast, then orbit once still
             waitForStillThenOrbit()
+        case .glide:
+            rendersContinuously = true
         case .idle:
             rendersContinuously = keepsRendering
+            if sky?.viewLock != nil { return }
             waitForStillThenOrbit()          // was parked, held or settling: resume after it's still
         }
     }
@@ -914,7 +1219,7 @@ final class OrbitingSCNView: SCNView {
 
     private func cameraAngles() -> (az: Float, el: Float)? {
         guard let cam = pointOfView else { return nil }
-        let rel = cam.simdPosition - target
+        let rel = cam.simdPosition - orbit.pivot
         let d = simd_length(rel)
         guard d > 1e-3 else { return nil }
         return (atan2(rel.x, -rel.z), asin(max(-1, min(1, rel.y / d))))
@@ -967,22 +1272,43 @@ final class OrbitingSCNView: SCNView {
         case .leftMouseDown where inside && event.clickCount == 2:
             // Kept from SceneKit's camera control, which would otherwise treat it as the start of a drag.
             dragging = false
+            if clickToggledObstructions { clickToggledObstructions = false; sky?.toggleObstructions() }
             toggleZoom()
             return false
         case .leftMouseDown:
             guard inside else { return true }
             dragging = true
+            defaultCameraController.target = SCNVector3(orbit.pivot)
+            updateElevationLimit()
             dragMoved = false
+            lastDragLocation = event.locationInWindow
+            caughtCoast = false
+            clickToggledObstructions = false
+            pressLocation = isTopmost(at: event.locationInWindow) ? event.locationInWindow : nil
             dragSamples.removeAll()
             if case .coast = orbit.currentMode {
-                dragMoved = true
+                caughtCoast = true
                 stopAutoOrbit()              // caught the spinning camera: hold it until released
             }
         case .leftMouseDragged:
             guard dragging else { return true }
             if !dragMoved {
+                if let p = pressLocation,
+                   hypot(event.locationInWindow.x - p.x, event.locationInWindow.y - p.y) < Self.dragThreshold { return false }
                 dragMoved = true
+                if sky?.viewLock != nil {    // a drag takes over from a locked view; the orbit resumes once still
+                    sky?.setViewLock(nil)
+                    orbit.returnHome()
+                }
+                ownsDrag = earth.isZoomedOut || orbit.isReturning
                 stopAutoOrbit()              // holding the camera: don't resume until released
+                defaultCameraController.target = SCNVector3(orbit.pivot)      // turn about what it's looking at
+            }
+            if ownsDrag {
+                dragCamera(to: event.locationInWindow)
+                if let a = cameraAngles() { dragSamples.append((event.timestamp, a.az, a.el)) }
+                dragSamples.removeAll { event.timestamp - $0.time > 0.25 }
+                return false
             }
             // The monitor runs before SceneKit handles this event, so this records the pose produced by
             // the previous one; the one-event lag doesn't matter for a velocity estimate.
@@ -992,7 +1318,11 @@ final class OrbitingSCNView: SCNView {
         case .leftMouseUp:
             guard dragging else { return true }
             dragging = false
-            guard dragMoved else { return true }     // a plain click
+            guard dragMoved else {                   // a plain click
+                if caughtCoast { waitForStillThenOrbit() }
+                if let p = pressLocation { click(at: convert(p, from: nil)) }
+                return true
+            }
             if let a = cameraAngles() { dragSamples.append((event.timestamp, a.az, a.el)) }
             let v = releaseVelocity(at: event.timestamp)
             if v.az != 0 || v.el != 0 {
@@ -1000,8 +1330,19 @@ final class OrbitingSCNView: SCNView {
                 rendersContinuously = true
             }
             waitForStillThenOrbit()
-        case .scrollWheel, .magnify:
+        case .magnify:
             guard inside else { return true }
+            if sky?.viewLock == nil {        // a locked view zooms without unlocking
+                pauseOrbit()
+                waitForStillThenOrbit()
+            }
+            // Ours rather than SceneKit's, which has no limits (it goes through the globe) and keeps its own idea of
+            // the camera, out of step with the drags we apply.
+            orbit.zoom(by: Float(event.magnification))
+            needsDisplay = true
+            return false
+        case .scrollWheel:
+            guard inside, sky?.viewLock == nil else { return true }     // a locked view zooms without unlocking
             pauseOrbit()
             waitForStillThenOrbit()          // keeps running across a stream of scroll events
         default:
@@ -1022,8 +1363,11 @@ final class OrbitingSCNView: SCNView {
 /// * `.focus`: glides to a fixed azimuth/elevation and parks there (alignment mode). A critically damped
 ///   spring (no overshoot) whose pull is capped, so long moves cruise at a moderate speed; it starts from
 ///   the camera's current velocity and fades in over `focusRampSeconds`, so leaving the orbit is seamless.
+/// * `.glide`: a timed, eased move to a fixed view, where it parks (the locked views). It can also bring the camera
+///   closer and raise the point it looks at; `returnHome` undoes those, alongside whatever mode follows.
 final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
-    enum Mode { case idle, coast(azRate: Float, elRate: Float), orbit, focus(azDeg: Float, elDeg: Float) }
+    enum Mode { case idle, coast(azRate: Float, elRate: Float), orbit, focus(azDeg: Float, elDeg: Float),
+                     glide(SkyScene.Aim, seconds: Float) }
 
     static let elevationDeg: Float = 30
     static let speedDegPerSec: Float = 5         // one revolution every 72 s
@@ -1035,7 +1379,10 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
     static let focusMaxPullDeg: Float = 50       // caps cruise speed at ω·pull/2 = 50°/s
     static let focusRampSeconds: Float = 1.0
     static let focusParkDeg: Float = 0.005       // within this (and nearly still) → snap exactly and stop
-    static let maxElevationDeg: Float = 88       // same limits as the drag controller
+    static let maxElevationDeg: Float = 88
+    /// "Straight down": a hair off vertical, where the camera still has an azimuth (and so a way up).
+    static let overheadElevationDeg: Float = 89.9
+    static let carrySeconds: Float = 0.2         // how fast an interrupted glide's speed dies away in the orbit
     /// Above the ground in the dish view; down to the south pole in the Earth view.
     static func minElevationDeg(earthView: Bool) -> Float { earthView ? -maxElevationDeg : 4 }
 
@@ -1048,7 +1395,23 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
     /// Camera angular velocity (rad/s) as last driven, so a new motion can pick up where the last left off.
     private var azVel: Float = 0
     private var elVel: Float = 0
-    /// Called (on the render thread) when `.focus` has parked the camera and gone idle.
+    /// Velocity as the current mode began, for `.glide` and `.orbit` to blend out of.
+    private var entryVel = SIMD2<Float>(0, 0)
+    /// How far above `target` the camera is aimed (non-zero only in, or leaving, the side-on antenna view).
+    private var lift: Float = 0
+    /// The orbit's distance, kept from the start of a glide until the camera is back there.
+    private var homeDistance: Float?
+    /// Time into, and eased progress (0…1) of, the way back there (see `returnHome`); nil = not on the way.
+    private var returnElapsed: Float?
+    /// Drag movement waiting for the next frame (see `turn`).
+    private var pendingTurn = SIMD2<Float>(0, 0)
+    /// Pinch magnification waiting for the next frame (see `zoom`).
+    private var pendingZoom: Float = 0
+    private var returnProgress: Float = 0
+    static let returnSeconds: Float = 0.8
+    /// Eased progress (0…1) of the current glide.
+    private var glideProgress: Float = 0
+    /// Called (on the render thread) when `.focus` or `.glide` has parked the camera and gone idle.
     var onParked: (@Sendable () -> Void)?
     /// Called (on the render thread) after each frame has been rendered.
     var onRendered: (@Sendable () -> Void)?
@@ -1059,6 +1422,63 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
     init(target: SIMD3<Float>, earth: EarthView? = nil) {
         self.target = target
         self.earth = earth
+    }
+
+    /// The point the camera is aimed at and turns about.
+    var pivot: SIMD3<Float> {
+        lock.lock(); defer { lock.unlock() }
+        return target + SIMD3(0, lift, 0)
+    }
+
+    var restingDistance: Float? {
+        lock.lock(); defer { lock.unlock() }
+        return homeDistance
+    }
+
+    /// Starts backing out of a closer view to the orbit's distance and centre. It runs alongside any mode,
+    /// including a drag, so leaving the view always zooms out straight away.
+    func returnHome() {
+        lock.lock(); defer { lock.unlock() }
+        guard homeDistance != nil else { return }
+        returnElapsed = 0
+        returnProgress = 0
+    }
+
+    /// Turns the camera about its aim point by these angles (radians), for a drag. Applied by the render loop in its
+    /// next frame: moving the camera from here would race with it, or, under the lock, deadlock (SceneKit holds
+    /// its own scene lock while it calls the render loop).
+    func turn(az: Float, el: Float) {
+        lock.lock(); defer { lock.unlock() }
+        pendingTurn += SIMD2(az, el)
+    }
+
+    /// Moves the camera in or out for a pinch of this much magnification (+ = in), in the next frame.
+    func zoom(by magnification: Float) {
+        lock.lock(); defer { lock.unlock() }
+        pendingZoom += magnification
+    }
+
+    /// The camera's distance after a pinch. In the Earth view it's the height above the surface that scales, so the
+    /// surface grows with the fingers and the camera stays outside the satellites; in the dish view, the distance
+    /// from the scene's centre, at SceneKit's rate.
+    static func zoomed(_ distance: Float, by magnification: Float, earthView: Bool) -> Float {
+        let floor = earthView ? EarthView.radius : 0
+        let closest = earthView ? EarthView.radius + 0.1 : 0.6
+        return min(maxDistance, max(closest, floor + (distance - floor) * exp(-magnification * (earthView ? 1 : 2))))
+    }
+    static let maxDistance: Float = 8
+
+    var isReturning: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return returnElapsed != nil
+    }
+
+    /// Forgets any displacement (the camera is about to be placed afresh).
+    func recenter() {
+        lock.lock(); defer { lock.unlock() }
+        lift = 0
+        homeDistance = nil
+        returnElapsed = nil
     }
 
     var currentMode: Mode {
@@ -1072,13 +1492,17 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
             mode = m
             return
         }
+        if case .glide = m { entryVel = SIMD2(azVel, elVel); returnElapsed = nil }     // it sets the distance itself
+        else if case .glide = mode, case .orbit = m { entryVel = SIMD2(azVel, elVel) }
+        else { entryVel = .zero }
+        glideProgress = 0
         mode = m
         elapsed = 0
         lastTime = nil
         switch m {
         case .idle: azVel = 0; elVel = 0
         case let .coast(azRate, elRate): azVel = azRate; elVel = elRate
-        case .orbit, .focus: break
+        case .orbit, .focus, .glide: break
         }
     }
 
@@ -1103,32 +1527,55 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         lock.lock()
         SkyScene.applyLensShift(to: cam, viewport: renderer.currentViewport.size)
         let parked = driveCamera(cam, time: time)
+        let lift = self.lift
         lock.unlock()
-        earth?.renderFrame(camera: cam)
+        if let earth {
+            let zoomed = earth.renderFrame(camera: cam, lift: lift)
+            if zoomed != lift { lock.lock(); self.lift = zoomed; lock.unlock() }
+        }
         if parked, let onParked { onParked() }
     }
 
-    /// Moves the camera one frame; true when `.focus` has just parked it. Called with `lock` held.
+    /// Moves the camera one frame; true when `.focus` or `.glide` has just parked it. Called with `lock` held.
     private func driveCamera(_ cam: SCNNode, time: TimeInterval) -> Bool {
-        if case .idle = mode { return false }
-        let dt = Float(min(1.0 / 20, time - (lastTime ?? time)))   // cap hitches so they don't jump
+        if case .idle = mode, returnElapsed == nil, pendingTurn == .zero, pendingZoom == 0 { return false }
+        var dt = Float(min(1.0 / 20, time - (lastTime ?? time)))   // cap hitches so they don't jump
         lastTime = time
         elapsed += dt
-        guard dt > 0 else { return false }
+        // A gesture shows in the first frame after it, which may be the only one if nothing else is moving.
+        guard dt > 0 || pendingTurn != .zero || pendingZoom != 0 else { return false }
+        dt = max(dt, 1e-4)
 
-        let rel = cam.simdPosition - target
-        let dist = simd_length(rel)
+        let rel = cam.simdPosition - target - SIMD3(0, lift, 0)
+        var dist = simd_length(rel)
         guard dist > 1e-3 else { return false }
-        let el0 = asin(max(-1, min(1, rel.y / dist)))
-        let az0 = atan2(rel.x, -rel.z)
-        var el = el0, az = az0
         let rad = Float.pi / 180
-        let elRange = Self.minElevationDeg(earthView: earth?.isAnimatingOrOut ?? false) * rad ... Self.maxElevationDeg * rad
+        let earthView = earth?.isAnimatingOrOut ?? false
+        var el0 = atan2(rel.y, simd_length(SIMD2(rel.x, rel.z)))      // (asin is imprecise near vertical)
+        var az0 = atan2(rel.x, -rel.z)
+        // (Ease back into range from the overhead and side-on views, don't snap.)
+        let elRange = min(Self.minElevationDeg(earthView: earthView) * rad, el0) ... max(Self.maxElevationDeg * rad, el0)
+        // Gestures first, so they don't count toward the velocity below.
+        az0 += pendingTurn.x
+        el0 = min(elRange.upperBound, max(elRange.lowerBound, el0 + pendingTurn.y))
+        if pendingZoom != 0 { dist = Self.zoomed(dist, by: pendingZoom, earthView: earthView) }
+        pendingTurn = .zero
+        pendingZoom = 0
+        var el = el0, az = az0
         var parked = false
+        if let t = returnElapsed, let home = homeDistance {
+            let e = Self.smootherstep((t + dt) / Self.returnSeconds)
+            let k = e >= 1 ? 1 : (e - returnProgress) / (1 - returnProgress)
+            dist += (home - dist) * k
+            lift -= lift * k
+            returnElapsed = t + dt
+            returnProgress = e
+            if e >= 1 { homeDistance = nil; returnElapsed = nil }
+        }
 
         switch mode {
         case .idle:
-            return false
+            break                                                     // only backing out, or being dragged
         case .coast(var azRate, var elRate):
             let decay = exp(-dt / Self.coastSeconds)
             azRate *= decay
@@ -1141,6 +1588,25 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
             let envelope = Self.smootherstep(elapsed / Self.rampSeconds)
             el += (Self.elevationDeg * rad - el) * (1 - exp(-dt / Self.easeSeconds)) * envelope
             az += Self.speedDegPerSec * rad * envelope * dt
+            let carry = entryVel * exp(-elapsed / Self.carrySeconds) * dt
+            az += carry.x
+            el += carry.y
+        case let .glide(aim, seconds):
+            let home = homeDistance ?? dist
+            homeDistance = home
+            // Run out the velocity it started with (so there's no kick), and each frame close the same eased
+            // fraction of whatever gap remains, which lands exactly on the target at the end.
+            let t = min(1, elapsed / seconds), e = Self.smootherstep(t)
+            let decay = (1 - t) * (1 - t) * (1 - t) * dt
+            az += entryVel.x * decay
+            el += entryVel.y * decay
+            let k = e >= 1 ? 1 : (e - glideProgress) / (1 - glideProgress)
+            glideProgress = e
+            az += remainder(aim.azDeg * rad - az, 2 * .pi) * k
+            el += (aim.elDeg * rad - el) * k
+            dist += ((aim.distance ?? home) - dist) * k
+            lift += (aim.lift - lift) * k
+            if t >= 1 { mode = .idle; parked = true }
         case let .focus(targetAz, targetEl):
             let envelope = Self.smootherstep(elapsed / Self.focusRampSeconds)
             let w = Self.focusStiffness, pull = Self.focusMaxPullDeg * rad
@@ -1154,14 +1620,14 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
             dAz = remainder(targetAz * rad - az, 2 * .pi)
             dEl = targetEl * rad - el
             let near = Self.focusParkDeg * rad
-            if abs(dAz) < near, abs(dEl) < near, abs(azVel) < near, abs(elVel) < near {
+            if homeDistance == nil, abs(dAz) < near, abs(dEl) < near, abs(azVel) < near, abs(elVel) < near {
                 az = targetAz * rad
                 el = targetEl * rad
                 mode = .idle
                 parked = true
             }
         }
-        el = min(elRange.upperBound, max(elRange.lowerBound, el))
+        if case .glide = mode {} else if !parked { el = min(elRange.upperBound, max(elRange.lowerBound, el)) }
         if case .focus = mode {} else {
             // Remember the velocity actually produced, for a later `.focus` to continue from.
             azVel = remainder(az - az0, 2 * .pi) / dt
@@ -1169,8 +1635,9 @@ final class AutoOrbit: NSObject, SCNSceneRendererDelegate, @unchecked Sendable {
         }
         if parked { azVel = 0; elVel = 0 }
 
-        cam.simdPosition = target + SIMD3(cos(el) * sin(az), sin(el), -cos(el) * cos(az)) * dist
-        cam.simdLook(at: target, up: SIMD3(0, 1, 0), localFront: SIMD3(0, 0, -1))
+        let pivot = target + SIMD3(0, lift, 0)
+        cam.simdPosition = pivot + SIMD3(cos(el) * sin(az), sin(el), -cos(el) * cos(az)) * dist
+        cam.simdLook(at: pivot, up: SIMD3(0, 1, 0), localFront: SIMD3(0, 0, -1))
         return parked
     }
 }
