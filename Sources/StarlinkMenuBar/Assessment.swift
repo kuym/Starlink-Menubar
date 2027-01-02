@@ -24,6 +24,29 @@ enum IconState: Equatable {
     case bars(Int)                // 0…4
 }
 
+/// Something wrong that pointing the dish won't fix. The menu bar shows the same alert for them all; the popup says
+/// which it is.
+enum DishProblem {
+    case disabledService, thermal, hardware
+
+    var label: String {
+        switch self {
+        case .disabledService: "Disabled Service"
+        case .thermal: "Thermal Error"
+        case .hardware: "Service Needed"
+        }
+    }
+}
+
+extension DishStatus {
+    /// The active alert that has stopped the dish working, if any.
+    var fault: Alert? { alerts.first { ["thermal_shutdown", "motors_stuck", "dish_water_detected"].contains($0.key) } }
+
+    var problem: DishProblem? {
+        isDisabled ? .disabledService : fault.map { $0.kind == .thermal ? .thermal : .hardware }
+    }
+}
+
 struct Assessment {
     var icon: IconState
     var headline: String
@@ -34,8 +57,7 @@ struct Assessment {
             return .init(icon: .disabled, headline: "Service disabled",
                          detail: DishStatus.disablementCodes[s.disablementCode])
         }
-        if let fault = s.alerts.first(where: { $0.key == "thermal_shutdown" || $0.key == "motors_stuck"
-                                               || $0.key == "dish_water_detected" }) {
+        if let fault = s.fault {
             return .init(icon: .hardwareFault(fault.key), headline: fault.title, detail: nil)
         }
         if let o = s.outage {

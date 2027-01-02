@@ -117,7 +117,7 @@ final class SatelliteBeams: @unchecked Sendable {
         inputsVersion += 1
     }
 
-    /// The antenna face's normal in scene coordinates; nil while there's no dish.
+    /// The antenna face's normal in scene coordinates; nil (no beams) while there's no dish or no service.
     func setBoresight(_ b: SIMD3<Float>?) {
         lock.lock(); defer { lock.unlock() }
         boresight = b

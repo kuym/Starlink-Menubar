@@ -1,9 +1,8 @@
 import AppKit
 
-/// Renders the menu bar image. Signal strength (and no signal) is the app's own symbol: a Starlink dish on
-/// its kickstand with the bars on its face, drawn from `Design/signal-icon.svg` (via `SignalIconShapes`) as a
-/// vector template image, so it's sharp at any scale and follows the menu bar's appearance. Error states swap
-/// in a coloured system symbol.
+/// Renders the menu bar image, the app's own symbol: a Starlink dish on its kickstand with the signal bars on its
+/// face, struck through without a dish, or with an exclamation mark for anything that needs attention. It's drawn from `Design/signal-icon.svg` (via `SignalIconShapes`) as a
+/// vector template image, so it's sharp at any scale and follows the menu bar's appearance.
 enum StatusIcon {
     static func image(for state: IconState) -> NSImage {
         switch state {
@@ -12,15 +11,13 @@ enum StatusIcon {
         case .searching:                         // the dish is there, but no service or connection yet
             return signal(bars: 0, label: "Starlink: no service")
         case .obstructed:
-            return symbol("tree.fill", color: .systemOrange, label: "Starlink obstructed")
+            return alert(label: "Starlink obstructed")
         case .misaligned:
-            return symbol("scope", weight: .bold, color: .systemYellow, label: "Starlink misaligned")
+            return alert(label: "Starlink misaligned")
         case .disabled:
-            return symbol("person.crop.circle.badge.exclamationmark", color: .systemRed, label: "Starlink service disabled")
+            return alert(label: "Starlink service disabled")
         case .hardwareFault(let key):
-            return key.hasPrefix("thermal")
-                ? symbol("thermometer.high", color: .systemRed, label: "Starlink thermal shutdown")
-                : symbol("exclamationmark.triangle.fill", color: .systemRed, label: "Starlink hardware fault")
+            return alert(label: key.hasPrefix("thermal") ? "Starlink thermal shutdown" : "Starlink hardware fault")
         case .notOnStarlink:                     // no dish found
             return signal(bars: nil, label: "No Starlink dish found")
         }
@@ -28,6 +25,32 @@ enum StatusIcon {
 
     /// The dish symbol with `bars` of 4 bars lit (0: dish there, no service), or (nil) struck through: no dish.
     static func signal(bars: Int?, label: String) -> NSImage {
+        draw(label: label) { fill, erase in
+            fill("frame")
+            fill("stand")
+            if let bars {
+                for i in 0..<max(0, min(4, bars)) { fill("bar-\(i + 1)") }
+            } else {
+                fill("none-edge")
+                erase("none-cut")                // the gap round the slash
+                fill("none-slash")
+            }
+        }
+    }
+
+    /// The dish symbol, hollow, with an exclamation mark: it needs attention.
+    static func alert(label: String) -> NSImage {
+        draw(label: label) { fill, erase in
+            fill("frame")
+            fill("stand")
+            fill("none-edge")
+            erase("alert-cut")                   // the gap round the mark
+            fill("alert-mark")
+        }
+    }
+
+    /// A template image composed of `SignalIconShapes` layers, each filled over or erased from those before it.
+    private static func draw(label: String, _ compose: @escaping (_ fill: (String) -> Void, _ erase: (String) -> Void) -> Void) -> NSImage {
         let L = SignalIconShapes.layers
         let img = NSImage(size: SignalIconShapes.size, flipped: true) { _ in
             guard let cg = NSGraphicsContext.current?.cgContext else { return false }
@@ -45,34 +68,15 @@ enum StatusIcon {
                 if faded { cg.endTransparencyLayer(); cg.setAlpha(1) }
             }
             cg.setFillColor(.black)
-            fill("frame")
-            fill("stand")
-            if let bars {
-                for i in 0..<max(0, min(4, bars)) { fill("bar-\(i + 1)") }
-            } else {
-                fill("none-edge")
-                cg.setBlendMode(.clear)          // the gap round the slash
-                fill("none-cut")
+            compose(fill) { id in
+                cg.setBlendMode(.clear)
+                fill(id)
                 cg.setBlendMode(.normal)
-                fill("none-slash")
             }
             return true
         }
         img.isTemplate = true
         img.accessibilityDescription = label
-        return img
-    }
-
-    private static func symbol(_ name: String, variable: Double? = nil, pointSize: CGFloat = 14,
-                               weight: NSFont.Weight = .regular, template: Bool = false,
-                               color: NSColor? = nil, label: String? = nil) -> NSImage {
-        let base = (variable.map { NSImage(systemSymbolName: name, variableValue: $0, accessibilityDescription: label) }
-                    ?? NSImage(systemSymbolName: name, accessibilityDescription: label))
-            ?? NSImage(systemSymbolName: "questionmark", accessibilityDescription: label)!
-        var config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-        if let color, !template { config = config.applying(.init(paletteColors: [color])) }
-        let img = base.withSymbolConfiguration(config) ?? base
-        img.isTemplate = template
         return img
     }
 }

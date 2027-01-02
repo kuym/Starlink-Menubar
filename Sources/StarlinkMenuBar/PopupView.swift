@@ -82,17 +82,30 @@ struct SkyHUD: View {
             HStack(alignment: .top) {
                 Button { onToggleZoom() } label: {
                     HStack(alignment: .center, spacing: 2) {
-                        SatelliteGlyph()
-                            .fill(Self.accent, style: FillStyle(eoFill: true))
-                            .frame(width: 23, height: 23)
-                        Image(systemName: "cellularbars", variableValue: Double(Assessment.bars(status)) / 4)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(.white)
+                        if status.problem == .disabledService {
+                            DisconnectedSatelliteGlyph(colour: Self.accent)
+                                .frame(width: 23, height: 23)
+                        } else {
+                            SatelliteGlyph()
+                                .fill(Self.accent, style: FillStyle(eoFill: true))
+                                .frame(width: 23, height: 23)
+                            Image(systemName: "cellularbars", variableValue: Double(Assessment.bars(status)) / 4)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
                     }
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("Signal: \(Assessment.bars(status)) of 4 bars. Click to zoom out to the Earth view, or back in")
+                .help((status.problem == .disabledService ? "No service." : "Signal: \(Assessment.bars(status)) of 4 bars.")
+                      + " Click to zoom out to the Earth view, or back in")
+                if let problem = status.problem {
+                    Text(problem.label)
+                        .font(.system(size: Self.textSize, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(height: 23)
+                        .allowsHitTesting(false)
+                }
                 Spacer()
                 VStack(alignment: .trailing, spacing: 6) {
                     LocationButton(location: location)

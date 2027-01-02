@@ -25,8 +25,8 @@ open build/StarlinkMenuBar.app       # allow the one-time "Local Network" prompt
 ### At a glance
 
 The menu bar icon is a little dish with 0–4 signal bars on its face. It's struck through when there's no Starlink
-dish on your network, and changes when something needs attention: an orange tree when the dish is obstructed, a yellow
-crosshair when it's misaligned, and a red symbol for faults or disabled service.
+dish on your network, and changes when something needs attention: an exclamation mark on the dish when it's obstructed,
+misaligned, too hot, broken or out of service. Click it to see which.
 
 ### The sky above your dish
 

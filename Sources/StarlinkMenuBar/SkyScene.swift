@@ -65,6 +65,11 @@ final class SkyScene {
     /// What to do to align the dish, under the antenna; shown only in the antenna view.
     private let alignLabel = SCNNode()
     private var alignLabelText = ""
+    /// A sign floating to the right of the antenna while the dish has a fault: turned to the camera about the
+    /// antenna's centre, so it stays on the right from every side.
+    private let faultSign = SCNNode()
+    private let faultSignPlane = SCNNode()
+    private var problem: DishProblem?
     static let compassRadius: Float = 1.0
     static let shortTickLength: Float = 0.04
     static let azimuthTickLength: Float = shortTickLength * 4
@@ -99,7 +104,7 @@ final class SkyScene {
     /// camera should park. nil = normal mode (auto-orbit).
     private(set) var alignmentFocusAzimuthDeg: Float?
     private var domeOpacity: CGFloat {
-        if obstructionsDismissed || viewLock == .antenna { return 0 }
+        if obstructionsDismissed || viewLock == .antenna || showsFaultSign { return 0 }
         return alignmentFocusAzimuthDeg == nil ? 1 : Self.alignmentModeDotOpacity
     }
 
@@ -130,6 +135,7 @@ final class SkyScene {
         buildTerminal()
         buildOutline()
         buildAzimuthTick()
+        buildFaultSign()
         dome.renderingOrder = 10          // after the opaque terminal, so faded dots blend over it
         dishRoot.addChildNode(dome)
         dishRoot.addChildNode(beams.root)
@@ -183,6 +189,7 @@ final class SkyScene {
             placeCompass()
             placeAzimuthTick()
             placeAzimuthLabel()
+            placeFaultSign()
         }
     }
 
@@ -285,6 +292,51 @@ final class SkyScene {
         }
     }
 
+    // MARK: Problems
+
+    /// A thermal or hardware fault, which takes the obstruction map's place.
+    private var showsFaultSign: Bool { problem == .thermal || problem == .hardware }
+
+    private func buildFaultSign() {
+        let width = CGFloat(Self.terminalLength * 0.75)
+        let plane = SCNPlane(width: width, height: width * WarningSign.size.height / WarningSign.size.width)
+        let m = SCNMaterial()
+        m.lightingModel = .constant
+        m.diffuse.mipFilter = .linear
+        m.isDoubleSided = true
+        m.readsFromDepthBuffer = false
+        m.writesToDepthBuffer = false
+        plane.materials = [m]
+        faultSignPlane.geometry = plane
+        faultSignPlane.renderingOrder = 30                       // over everything, like the alignment label
+        faultSign.addChildNode(faultSignPlane)
+        faultSign.simdPosition = Self.terminalCenter
+        faultSign.constraints = [SCNBillboardConstraint()]
+        faultSign.opacity = 0
+        placeFaultSign()
+        dishRoot.addChildNode(faultSign)
+    }
+
+    /// Beside the antenna and its outline however they're turned. Smaller in the close-up antenna views: inside the
+    /// compass face on, and inside the window side on.
+    private func placeFaultSign() {
+        let (x, scale): (Float, Float) = viewLock != .antenna ? (0.56, 1) : isFaceOn ? (0.363, 0.85) : (0.39, 0.38)
+        faultSignPlane.simdPosition = SIMD3(x, 0, 0)
+        faultSignPlane.simdScale = SIMD3(repeating: scale)
+    }
+
+    private func setProblem(_ p: DishProblem?) {
+        guard p != problem else { return }
+        problem = p
+        if showsFaultSign {                                      // otherwise it keeps its picture while it fades out
+            faultSignPlane.geometry?.firstMaterial?.diffuse.contents = (p == .thermal ? WarningSign.hotSurface : .service).image()
+        }
+        fade {
+            faultSign.opacity = showsFaultSign ? 1 : 0
+            dome.opacity = domeOpacity
+        }
+    }
+
     // MARK: Alignment label
 
     /// "Align: 7.2° CW": the larger of the two errors, and which way to move the dish to reduce it.
@@ -368,7 +420,7 @@ final class SkyScene {
 
     /// The antenna's boresight while the obstruction map can be clicked (whether or not it's clicked away).
     var clickableDomeBoresight: SIMD3<Float>? {
-        dome.isHidden || dome.geometry == nil || viewLock == .antenna ? nil : dishAxes?.columns.2
+        dome.isHidden || dome.geometry == nil || viewLock == .antenna || showsFaultSign ? nil : dishAxes?.columns.2
     }
 
     func update(status: DishStatus?, map: ObstructionMap?, animated: Bool = true) {
@@ -381,6 +433,7 @@ final class SkyScene {
         SCNTransaction.animationDuration = snap ? 0 : 0.6
         defer { SCNTransaction.commit() }
 
+        setProblem(status?.problem)
         guard let status else {
             alignmentFocusAzimuthDeg = nil
             dishAxes = nil
@@ -396,7 +449,7 @@ final class SkyScene {
         let axes = Self.dishAxes(status)
         let ideal = Self.idealAxes(axes, alignment: a)
         dishAxes = axes
-        beams.setBoresight(axes.columns.2)
+        beams.setBoresight(status.problem == .disabledService ? nil : axes.columns.2)      // no service, no beams
         let wasFocused = alignmentFocusAzimuthDeg != nil
         alignmentFocusAzimuthDeg = Self.needsAlignmentMode(a, wasOn: wasFocused)
             ? ideal.flatMap(Self.boresightAzimuthDeg) ?? a.desiredAzimuthDeg : nil
